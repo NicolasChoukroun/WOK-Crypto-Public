@@ -1,0 +1,200 @@
+//! The epoch STARK, on the verifying side.
+//!
+//! Each epoch, a prover runs the WOK consensus rules over the epoch's blocks inside the RISC
+//! Zero zkVM (`wallet/zk`) and publishes an [`EpochProof`]: the public claim
+//! ([`EpochClaim`]: from which header and roots to which header and roots) and a *succinct*
+//! receipt. A succinct receipt is a STARK: FRI over BabyBear with Poseidon2, recursively
+//! compressed, about 200 KiB, no elliptic curve and no trusted setup. The Groth16 form that RISC
+//! Zero also offers is a SNARK on BN254 and is refused here by type, not by configuration.
+//!
+//! What a valid proof means is defined by `wok_core::epoch_proof::run_epoch`; this crate checks
+//! that the receipt is genuine, that it was produced by exactly that program
+//! ([`EPOCH_IMAGE_ID`]), and that its claim joins two headers this node already holds as
+//! certified.
+
+use risc0_zkvm::{InnerReceipt, Receipt};
+use serde::{Deserialize, Serialize};
+use wok_core::block::BlockHeader;
+pub use wok_core::epoch_proof::{EpochClaim, EpochWitness, STATEMENT_VERSION};
+use wok_core::Hash32;
+
+mod image_id;
+pub use image_id::EPOCH_IMAGE_ID;
+
+/// A succinct receipt is about 200–250 KiB; anything far larger is refused before decoding.
+pub const MAX_RECEIPT_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Debug, thiserror::Error)]
+pub enum ZkError {
+    #[error("this build has no epoch image id: the prover has not been built for it")]
+    NoImage,
+    #[error("receipt of {0} bytes is over the limit")]
+    TooLarge(usize),
+    #[error("receipt does not decode: {0}")]
+    Decode(String),
+    #[error("only a succinct STARK receipt is accepted, not {0}")]
+    WrongKind(&'static str),
+    #[error("receipt does not verify: {0}")]
+    Verify(String),
+    #[error("the claim attached does not match the receipt's journal")]
+    ClaimMismatch,
+    #[error("{0}")]
+    Link(String),
+}
+
+/// One epoch's proof of state, as stored and as sent between nodes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EpochProof {
+    pub claim: EpochClaim,
+    /// `bincode` of a `risc0_zkvm::Receipt` whose inner receipt is `Succinct`.
+    pub receipt: Vec<u8>,
+}
+
+impl EpochProof {
+    pub fn epoch(&self) -> u64 {
+        self.claim.epoch
+    }
+
+    /// Hex image id, for logs and the inspector API.
+    pub fn image_hex() -> String {
+        EPOCH_IMAGE_ID.iter().map(|w| hex::encode(w.to_le_bytes())).collect()
+    }
+}
+
+pub fn image_is_set() -> bool {
+    EPOCH_IMAGE_ID != [0u32; 8]
+}
+
+/// Check the receipt alone: genuine, succinct, from [`EPOCH_IMAGE_ID`], journal equal to the
+/// attached claim.
+pub fn verify_receipt(proof: &EpochProof) -> Result<(), ZkError> {
+    if !image_is_set() {
+        return Err(ZkError::NoImage);
+    }
+    verify_receipt_for(proof, EPOCH_IMAGE_ID)
+}
+
+/// [`verify_receipt`] against an explicit image id (the prover checks its own output with it).
+pub fn verify_receipt_for(proof: &EpochProof, image: [u32; 8]) -> Result<(), ZkError> {
+    verify_receipt_with(proof, image, &[image])
+}
+
+/// [`verify_receipt_for`] with an explicit set of images a nested proof claim may name. During an
+/// upgrade both the old and the new program are accepted; a proof of a foreign program never is.
+pub fn verify_receipt_with(proof: &EpochProof, image: [u32; 8], allowed: &[[u32; 8]]) -> Result<(), ZkError> {
+    if proof.receipt.len() > MAX_RECEIPT_BYTES {
+        return Err(ZkError::TooLarge(proof.receipt.len()));
+    }
+    let receipt: Receipt = bincode::deserialize(&proof.receipt).map_err(|e| ZkError::Decode(e.to_string()))?;
+    match &receipt.inner {
+        InnerReceipt::Succinct(_) => {}
+        InnerReceipt::Composite(_) => return Err(ZkError::WrongKind("a composite receipt")),
+        InnerReceipt::Groth16(_) => return Err(ZkError::WrongKind("a Groth16 SNARK")),
+        InnerReceipt::Fake(_) => return Err(ZkError::WrongKind("a fake development receipt")),
+        _ => return Err(ZkError::WrongKind("an unknown receipt kind")),
+    }
+    receipt.verify(image).map_err(|e| ZkError::Verify(e.to_string()))?;
+    let claim: EpochClaim = bincode::deserialize(&receipt.journal.bytes).map_err(|e| ZkError::Decode(e.to_string()))?;
+    if claim != proof.claim {
+        return Err(ZkError::ClaimMismatch);
+    }
+    // Proof claims inside the epoch were verified by composition against `verified_image`; it must
+    // be one of the accepted epoch programs, or the recursion would trust a foreign program.
+    if let Some(inner) = claim.verified_image {
+        if !allowed.contains(&inner) {
+            return Err(ZkError::Verify("the epoch verified proofs of another program".into()));
+        }
+    }
+    Ok(())
+}
+
+/// The verifier a node installs into consensus (`wok_core::epoch_proof::set_proof_verifier`), used
+/// when a block carries a proof claim. `allowed` comes from genesis state; an empty list means the
+/// compiled-in [`EPOCH_IMAGE_ID`], which is what a fresh network uses. Consensus accepts a proof
+/// whose program id is in the list, so a guest upgrade that lists both ids is a scheduled fork.
+pub fn consensus_verifier(claim: &EpochClaim, receipt: &[u8], allowed: &[[u32; 8]]) -> wok_core::Result<()> {
+    let proof = EpochProof { claim: claim.clone(), receipt: receipt.to_vec() };
+    let images: Vec<[u32; 8]> = if allowed.is_empty() { vec![EPOCH_IMAGE_ID] } else { allowed.to_vec() };
+    for image in images.iter().copied() {
+        if verify_receipt_with(&proof, image, &images).is_ok() {
+            return Ok(());
+        }
+    }
+    Err(wok_core::Error::Invalid("epoch proof: no accepted image id verifies this receipt".into()))
+}
+
+/// Install [`consensus_verifier`]; call once at start-up, before any block is checked.
+pub fn install() {
+    wok_core::epoch_proof::set_proof_verifier(consensus_verifier);
+}
+
+impl EpochProof {
+    /// The transaction that claims this proof's bounty. Anyone may broadcast it: the reward
+    /// address is inside the proof.
+    pub fn claim_tx(&self, network: u8) -> wok_core::Tx {
+        let mut tx = wok_core::Tx::new(wok_core::TxKind::Prove, network);
+        tx.action = Some(wok_core::Action::EpochProof { claim: self.claim.clone(), receipt: self.receipt.clone() });
+        tx
+    }
+}
+
+/// Everything a node checks before it stores or relays a proof: the receipt, and that the claim
+/// runs from `start` (genesis, or the checkpoint that closed the previous epoch) to `end` (the
+/// checkpoint that closed this one), on this chain.
+pub fn verify_epoch(proof: &EpochProof, network: u8, genesis_hash: Hash32, start: &BlockHeader, end: &BlockHeader) -> Result<(), ZkError> {
+    // The cheap link check first: a proof for the wrong headers is refused without the STARK.
+    wok_core::epoch_proof::claim_links(&proof.claim, network, genesis_hash, start, end).map_err(|e| ZkError::Link(e.to_string()))?;
+    verify_receipt(proof)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn claim() -> EpochClaim {
+        EpochClaim {
+            statement_version: STATEMENT_VERSION,
+            network: 3,
+            genesis_hash: Hash32::ZERO,
+            epoch: 0,
+            start_header: Hash32::ZERO,
+            start_height: 0,
+            start_roots: [Hash32::ZERO; 5],
+            end_header: Hash32::ZERO,
+            end_height: 1,
+            end_roots: [Hash32::ZERO; 5],
+            blocks: 1,
+            transactions: 0,
+            reward_to: wok_core::Address::from_hash(wok_core::AddressKind::Direct, [0u8; 32], 3),
+            verified_image: None,
+        }
+    }
+
+    /// The pinned id must be the id of the guest binary shipped in `wallet/zk/guest-bin`, so a
+    /// reviewer can check what program the proofs are proofs of.
+    #[test]
+    fn the_image_id_is_the_shipped_guest() {
+        let bin = include_bytes!("../../../zk/guest-bin/wok-epoch.bin");
+        let id = risc0_zkvm::compute_image_id(bin).unwrap();
+        assert_eq!(id, risc0_zkvm::sha::Digest::from(EPOCH_IMAGE_ID));
+    }
+
+    #[test]
+    fn garbage_and_oversized_receipts_are_refused() {
+        let p = EpochProof { claim: claim(), receipt: vec![1, 2, 3] };
+        assert!(verify_receipt_for(&p, [1; 8]).is_err());
+        let p = EpochProof { claim: claim(), receipt: vec![0; MAX_RECEIPT_BYTES + 1] };
+        assert!(matches!(verify_receipt_for(&p, [1; 8]), Err(ZkError::TooLarge(_))));
+    }
+
+    #[test]
+    fn a_fake_receipt_is_refused_by_kind() {
+        use risc0_zkvm::{FakeReceipt, ReceiptClaim, MaybePruned};
+        let fake = Receipt::new(
+            InnerReceipt::Fake(FakeReceipt::new(MaybePruned::<ReceiptClaim>::Pruned(Default::default()))),
+            bincode::serialize(&claim()).unwrap(),
+        );
+        let p = EpochProof { claim: claim(), receipt: bincode::serialize(&fake).unwrap() };
+        assert!(matches!(verify_receipt_for(&p, [1; 8]), Err(ZkError::WrongKind(_))));
+    }
+}

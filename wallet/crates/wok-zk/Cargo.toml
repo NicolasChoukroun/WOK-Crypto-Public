@@ -1,0 +1,18 @@
+[package]
+name = "wok-zk"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license = "MIT"
+description = "WOK epoch STARK: verify a proof of state (every node), types shared with the prover."
+
+[dependencies]
+wok-core.workspace = true
+serde.workspace = true
+bincode.workspace = true
+thiserror.workspace = true
+hex.workspace = true
+# Verification only: no prover, no client, no Bonsai. `disable-dev-mode` makes sure a fake
+# development receipt can never pass, whatever the environment says.
+risc0-zkvm = { version = "=3.1.0", default-features = false, features = ["std", "disable-dev-mode"] }

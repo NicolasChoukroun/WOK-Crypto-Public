@@ -1,0 +1,32 @@
+WOK - LICENCE
+
+Copyright (c) 2026 Nicolas Choukroun, Nikkoid LLC. All rights reserved.
+
+The WOK wallet, validator node, network, libraries, build scripts, documentation and
+designs (the "Software") are the proprietary property of Nicolas Choukroun and Nikkoid
+LLC, and are protected by copyright, trade secret and other intellectual property laws.
+
+Two crates are the exception and are open code, published under the MIT licence as
+stated in their own LICENSE file and in their Cargo.toml:
+
+  wallet/crates/wok-core   the consensus rules: keys, transactions, state, block validation
+  wallet/crates/wok-zk     the epoch STARK verifier
+
+They are what the network enforces, so anyone can read them and check it. The wallet
+application itself - the interface, the desktop shell and the scripts that build and
+ship it - is not published.
+
+No licence or other right is granted in any part of the Software other than that MIT
+licence, whether express, implied or by estoppel. You may not use, copy, reproduce,
+modify, merge, publish, distribute, sublicense, sell, reverse engineer, decompile or
+create derivative works from the Software, in whole or in part, without the prior
+written authorisation of Nikkoid LLC.
+
+The Software is provided "as is", without warranty of any kind, express or implied,
+including but not limited to the warranties of merchantability, fitness for a
+particular purpose and non-infringement. In no event shall the copyright holders be
+liable for any claim, damages or other liability, whether in an action of contract,
+tort or otherwise, arising from, out of or in connection with the Software or the use
+or other dealings in the Software.
+
+Permissions: contact Nikkoid LLC at https://wok-os.com

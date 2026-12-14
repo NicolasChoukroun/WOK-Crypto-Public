@@ -1,0 +1,37 @@
+[package]
+name = "wok-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license = "MIT"
+description = "WOK chain and wallet primitives: post-quantum keys, addresses, transactions, state."
+
+[dependencies]
+ml-dsa = "0.1"
+bech32 = "0.11"
+bip39 = { version = "2", features = ["rand"] }
+blake3 = "1"
+# Poseidon2 over BabyBear for the committed state trees (see src/state_hash.rs). Pinned exactly:
+# a different version could change the round constants, and with them every state root.
+p3-baby-bear = "=0.8.0"
+p3-field = "=0.8.0"
+p3-symmetric = "=0.8.0"
+hkdf = "0.12"
+sha2 = "0.10"
+chacha20poly1305 = "0.10"
+argon2 = "0.5"
+bincode.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+hex.workspace = true
+rand.workspace = true
+zeroize = { version = "1", features = ["derive"] }
+subtle = "2"
+# Memo encryption: an ML-KEM-768 payment code, post-quantum by construction. `deterministic`
+# lets the wallet derive its decapsulation key from the spend phrase instead of storing it.
+ml-kem = { version = "0.2", features = ["deterministic"] }
+
+[dev-dependencies]
+serde_json.workspace = true
