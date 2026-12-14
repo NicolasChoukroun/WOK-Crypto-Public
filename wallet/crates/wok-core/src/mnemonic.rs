@@ -19,6 +19,13 @@ impl SeedPhrase {
         SeedPhrase { mnemonic: Mnemonic::from_entropy_in(Language::English, &entropy).expect("32 bytes") }
     }
 
+    /// A deterministic phrase from 32 bytes of entropy (test bots, vector tests).
+    pub fn from_entropy(entropy: [u8; 32]) -> Result<Self> {
+        let mnemonic = Mnemonic::from_entropy_in(Language::English, &entropy)
+            .map_err(|e| Error::Invalid(format!("bad seed entropy: {e}")))?;
+        Ok(SeedPhrase { mnemonic })
+    }
+
     pub fn from_words(text: &str) -> Result<Self> {
         let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
         let mnemonic = Mnemonic::parse_in_normalized(Language::English, &normalized)

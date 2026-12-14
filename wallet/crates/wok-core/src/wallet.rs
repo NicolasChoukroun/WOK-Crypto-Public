@@ -475,7 +475,87 @@ pub fn build_register(
 }
 
 pub fn build_unstake(state: &ChainState, keys: &WalletKeys, from: &Address, validator: [u8; 32], height: u64, now_ms: u64) -> Result<Tx> {
-    delegate_tx(state, keys, from, Action::Unstake { validator }, Amount::ZERO, height, now_ms)
+    staking_tx(state, keys, from, Action::Unstake { validator }, Some(validator), height, now_ms)
+}
+
+/// A staking action that pays its fee from liquid coins when the address has them, and
+/// otherwise from its stake (`Action::FromStake`), so an address whose coins are all bonded can
+/// still unstake or change its settings.
+fn staking_tx(
+    state: &ChainState,
+    keys: &WalletKeys,
+    from: &Address,
+    action: Action,
+    fee_from: Option<[u8; 32]>,
+    height: u64,
+    now_ms: u64,
+) -> Result<Tx> {
+    let liquid = spendable_total(state, from, now_ms);
+    // A 1.3 wallet writes protocol 5 transactions, which the mempool accepts before the fork
+    // block; the fork block is the first one that applies them. With liquid WOK the ordinary
+    // form pays the fee; with none the stake-paid form is the only way out.
+    if liquid >= consensus::fee_for(Amount::ZERO, 12_000, false) {
+        return delegate_tx(state, keys, from, action, Amount::ZERO, height, now_ms);
+    }
+    build_from_stake(state, keys, from, action, fee_from, height, now_ms)
+}
+
+/// The stake-paid form of a staking action. `fee_from` defaults to the largest delegation.
+pub fn build_from_stake(
+    state: &ChainState,
+    keys: &WalletKeys,
+    from: &Address,
+    action: Action,
+    fee_from: Option<[u8; 32]>,
+    height: u64,
+    now_ms: u64,
+) -> Result<Tx> {
+    let rec = state.stakes.get(from).ok_or(Error::InsufficientInputs)?;
+    let fee_from = match fee_from {
+        Some(v) => v,
+        None => {
+            // Largest delegation first, but never one whose fee would leave an operator's own
+            // self-bond just below the minimum: prefer another delegation when one exists.
+            let est = consensus::fee_for(Amount::ZERO, 12_000, false).0;
+            let mut candidates: Vec<([u8; 32], u64)> = rec.delegations.iter().map(|(v, a)| (*v, a.0)).collect();
+            candidates.sort_by(|a, b| b.1.cmp(&a.1));
+            let pick = candidates.iter().find(|(v, amt)| {
+                if *amt <= est {
+                    return false;
+                }
+                match state.validators.get(v) {
+                    Some(val) if val.operator == *from => {
+                        let left = val.self_bond.0.saturating_sub(est);
+                        !(left > 0 && left < consensus::MIN_VALIDATOR_BOND.0)
+                    }
+                    _ => true,
+                }
+            });
+            match pick {
+                Some((v, _)) => *v,
+                None => *candidates.first().map(|(v, _)| v).ok_or(Error::InsufficientInputs)?,
+            }
+        }
+    };
+    let with_recovery = needs_recovery(state, from, now_ms);
+    if with_recovery && !keys.has_recovery() {
+        return Err(Error::KeyFrozen);
+    }
+    let mut tx = Tx::new(TxKind::Delegate, state.network);
+    tx.valid_until_height = height + 120;
+    let key_ref = tx.ensure_key(keys)?;
+    // Placeholder signatures of the real size, so the fee is computed on the final size.
+    tx.action = Some(Action::FromStake {
+        address: *from,
+        key_ref,
+        sig: vec![0u8; 2_420],
+        recovery_sig: if with_recovery { Some(vec![0u8; 2_420]) } else { None },
+        fee_from,
+        action: Box::new(action),
+    });
+    tx.fee = consensus::fee_for(Amount::ZERO, tx.size() + 16, false);
+    tx.sign_from_stake(keys, with_recovery)?;
+    Ok(tx)
 }
 
 /// Spendable now, for the wallet's display.
@@ -496,18 +576,18 @@ pub fn build_unstake_part(
     if amount == Amount::ZERO {
         return Err(Error::Invalid("amount must be positive".into()));
     }
-    delegate_tx(state, keys, from, Action::UnstakePart { validator, amount }, Amount::ZERO, height, now_ms)
+    staking_tx(state, keys, from, Action::UnstakePart { validator, amount }, Some(validator), height, now_ms)
 }
 
 /// Turn restaking of fee rewards on or off for `from`.
 pub fn build_set_compound(state: &ChainState, keys: &WalletKeys, from: &Address, on: bool, height: u64, now_ms: u64) -> Result<Tx> {
-    delegate_tx(state, keys, from, Action::SetCompound { on }, Amount::ZERO, height, now_ms)
+    staking_tx(state, keys, from, Action::SetCompound { on }, None, height, now_ms)
 }
 
 /// Announce (or withdraw) `from` as a GPU prover: it joins the rotation for "prover of the day",
 /// which gets a head start on each closed epoch's proof bounty. Announcing alone earns nothing.
 pub fn build_prover_opt_in(state: &ChainState, keys: &WalletKeys, from: &Address, on: bool, height: u64, now_ms: u64) -> Result<Tx> {
-    delegate_tx(state, keys, from, Action::ProverOptIn { on }, Amount::ZERO, height, now_ms)
+    staking_tx(state, keys, from, Action::ProverOptIn { on }, None, height, now_ms)
 }
 
 /// A validator's heartbeat for the current epoch, signed with its identity key. No inputs, no fee.

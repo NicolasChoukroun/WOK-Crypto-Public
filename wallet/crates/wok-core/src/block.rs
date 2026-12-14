@@ -17,7 +17,7 @@ use crate::hash::{merkle_root, Hash32};
 use crate::keys::verify_with;
 use crate::state::{ChainState, CommitteeMember};
 use crate::tx::Tx;
-use crate::{CTX_ATTEST, PROTOCOL_VERSION};
+use crate::{protocol_of, CTX_ATTEST, PROTOCOL};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlockHeader {
@@ -246,7 +246,13 @@ pub fn fee_split(state: &ChainState, total: u64) -> FeeSplit {
     let active: Vec<&crate::state::CommitteeMember> = state
         .committee
         .iter()
-        .filter(|m| state.validators.get(&m.id).map(|v| v.active_epoch >= state.epoch).unwrap_or(false))
+        .filter(|m| {
+            state
+                .validators
+                .get(&m.id)
+                .map(|v| (!state.is_v6() || !v.jailed) && v.active_epoch >= state.epoch)
+                .unwrap_or(false)
+        })
         .collect();
     let paid: Vec<&crate::state::CommitteeMember> =
         if active.is_empty() { state.committee.iter().collect() } else { active };
@@ -355,9 +361,16 @@ pub fn execute_owned(
         let rate = next.epoch_tx_count.saturating_mul(60_000) / elapsed;
         let seed = Hash32::tagged(b"wok/epoch-seed", &[&prev_epoch_seed.0, &prev_epoch_first_block.0]);
         let epoch = prev_epoch + 1;
-        // The closing epoch's base pool goes to the stake that was active in it, before the next
-        // committee is drawn (restaked rewards count toward the new draw).
-        next.distribute_base_pool(height, timestamp_ms)?;
+        // Protocol 6: pay the closing epoch's base pool first, so rewards restaked from the
+        // delegator pools are not counted in that epoch's base-pool shares; then settle the
+        // delegator pools before the next draw. Protocol 4/5 history keeps the old order.
+        if next.is_v6() {
+            next.distribute_base_pool(height, timestamp_ms)?;
+            next.distribute_delegator_pools(height, timestamp_ms)?;
+        } else {
+            next.distribute_delegator_pools(height, timestamp_ms)?;
+            next.distribute_base_pool(height, timestamp_ms)?;
+        }
         let committee = next.next_committee(seed, epoch, rate);
         if committee.is_empty() {
             return Err(Error::Invalid("no eligible validator left for the next epoch".into()));
@@ -388,9 +401,12 @@ pub fn header_for(
     round: u32,
     timestamp_ms: u64,
 ) -> Result<BlockHeader> {
-    let (_, d) = execute(state, txs, evidence, timestamp_ms)?;
+    // A producer always writes its own protocol; on an older chain that block is the fork.
+    let mut s = state.clone();
+    s.enter_protocol(PROTOCOL, timestamp_ms);
+    let (_, d) = execute_owned(s, txs, evidence, timestamp_ms, true)?;
     Ok(BlockHeader {
-        version: PROTOCOL_VERSION,
+        version: PROTOCOL,
         network: state.network,
         height: state.height + 1,
         round,
@@ -434,7 +450,10 @@ pub fn check_proposal_owned(state: ChainState, block: &Block, now_ms: u64, check
 
 fn check_header_against(state: &ChainState, block: &Block, now_ms: u64) -> Result<()> {
     let h = &block.header;
-    if h.version != PROTOCOL_VERSION {
+    // Not older than the chain (after a fork the old form is refused), not newer than this
+    // release (it could not run those rules: it is outdated).
+    let p = protocol_of(h.version);
+    if p < state.protocol || p > PROTOCOL {
         return Err(Error::Version(h.version));
     }
     if h.network != state.network {
@@ -482,8 +501,10 @@ fn check_header_against(state: &ChainState, block: &Block, now_ms: u64) -> Resul
     Ok(())
 }
 
-fn finish_proposal(state: ChainState, block: &Block, check_roots: bool) -> Result<ChainState> {
+fn finish_proposal(mut state: ChainState, block: &Block, check_roots: bool) -> Result<ChainState> {
     let h = &block.header;
+    // A block of a newer protocol is the hard fork: it and every block after it run it.
+    state.enter_protocol(protocol_of(h.version), h.timestamp_ms);
     let total_supply = state.total_supply;
     let (mut next, d) = execute_owned(state, &block.txs, &block.evidence, h.timestamp_ms, check_roots)?;
     if d.fee_split != h.fee_split || d.fee_reserve != h.fee_reserve {

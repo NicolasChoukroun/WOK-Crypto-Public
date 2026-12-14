@@ -15,10 +15,14 @@ pub const MIN_FEE: Amount = Amount(100_000); // 0.001 WOK
 /// tiny transactions from being free.
 pub const MIN_FEE_PER_BYTE: Amount = Amount(4); // 0.00000004 WOK / byte
 
-/// Fee rate in basis points of the transferred amount, by network volume tier.
+/// Fee rate in basis points of the transferred amount. Only the launch rate is in force. The chain
+/// cannot measure dollar volume, so each later step of the published schedule (0.03 % once the
+/// network settles about $50 M a day, 0.01 % above $250 M) is a versioned upgrade that changes
+/// this constant, exactly like a threshold repricing. The two later values are kept here as the
+/// schedule's reference, not read by any rule.
 pub const FEE_RATE_BPS_LAUNCH: u64 = 5; // 0.05 %
-pub const FEE_RATE_BPS_50M: u64 = 3; // 0.03 % at $50 M/day
-pub const FEE_RATE_BPS_250M: u64 = 1; // 0.01 % at $250 M/day
+pub const FEE_RATE_BPS_50M: u64 = 3; // 0.03 %, by upgrade, at about $50 M/day
+pub const FEE_RATE_BPS_250M: u64 = 1; // 0.01 %, by upgrade, above $250 M/day
 
 /// Escrow premium multiplier on the base fee, paid entirely by the sender.
 pub const ESCROW_PREMIUM_MULT: u64 = 10;
@@ -98,8 +102,20 @@ pub const WEIGHT_IS_LINEAR: bool = true;
 /// pro rata to plain stake (no cap, no curve), delegators included. Splitting stake across many
 /// validators earns exactly nothing extra from it, so it cannot be farmed by Sybil validators.
 pub const BASE_REWARD_BPS: u64 = 3_000; // 30 %
-/// Share of every block's fees set aside for the epoch STARK. Taken from the fees before the
-/// base pool and the committee split (after the 5 % reserve), collected per epoch, and paid to
+/// Operator commission on a committee seat's share, in basis points, the same for every
+/// validator and fixed at genesis (`GenesisSpec::commission_bps`; this is its default). The rest
+/// of the seat's share belongs to everyone bonded to the validator, pro rata: the operator's own
+/// bond is paid in the block, delegators' parts collect in the validator's delegator pool and are
+/// paid at the end of the epoch, so a block does not write one output per delegator.
+pub const COMMISSION_BPS: u64 = 1_000; // 10 %
+
+/// After a hard fork (see `crate::PROTOCOL`) the last transactions of the older protocol age out
+/// over the 30-day body window (archive nodes drop them too); the fork is complete when they are
+/// gone. The wallet counts down to it.
+pub const FORK_SETTLE_MS: u64 = BODY_RETENTION_SECS * 1_000;
+/// Share of every block's fees set aside for the epoch STARK: 12 % of the block's total fees,
+/// taken beside the 5 % reserve and before the base pool and the committee split, collected per
+/// epoch, and paid to
 /// the first valid proof of that epoch. No proof, no payout: the bounty returns to the reserve
 /// once the epoch's bodies are deleted. Decided 2026-12-13.
 pub const PROVER_SHARE_BPS: u64 = 1_200; // 12 %

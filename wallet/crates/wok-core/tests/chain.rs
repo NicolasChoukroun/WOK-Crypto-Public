@@ -488,7 +488,9 @@ fn stake_unstake_and_unbond_round_trip() {
     assert_eq!(chain.state.stakes[&faucet_addr()].delegations[&v], Amount::from_wok(1_000));
     let un = wallet::build_unstake(&chain.state, &faucet(), &faucet_addr(), v, 1, chain.now).unwrap();
     chain.commit(vec![un]).unwrap();
-    assert_eq!(delegated(&chain), before);
+    // Settling the delegator pool at the delegation change may restake a few fee units back,
+    // so the delegated total is at least what it was before the unstake.
+    assert!(delegated(&chain) >= before);
     assert_eq!(chain.state.stakes[&faucet_addr()].unbonding.len(), 1);
     let liquid = chain.state.balance(&faucet_addr()).0;
     chain.now += UNBONDING_SECS * 1_000 + 1_000;
@@ -576,6 +578,7 @@ fn vesting_tranches_are_locked_by_consensus() {
         amount: Amount(1_000 * UNIT),
         note: "founder".into(),
         vesting: Some(Vesting { cliff_ms: 365 * DAY, tranches: 4, interval_ms: 30 * DAY }),
+        stake_with: None,
     });
     let (_, state) = genesis::build(&spec).unwrap();
     let mut chain = Chain { state, now: spec.timestamp_ms + 60_000, ids: vec![IdentityKey::from_seed([0x07; 32])] };
@@ -809,7 +812,7 @@ fn a_partial_unstake_keeps_the_rest_bonded() {
     let tx = wallet::build_unstake_part(&chain.state, &faucet(), &faucet_addr(), v, Amount::from_wok(2_000), chain.state.height, chain.now).unwrap();
     chain.commit(vec![tx]).unwrap();
     let rec = &chain.state.stakes[&faucet_addr()];
-    assert_eq!(rec.delegations[&v], Amount::from_wok(3_000));
+    assert!(rec.delegations[&v] >= Amount::from_wok(3_000), "the rest stays bonded (plus any settled fee reward)");
     assert_eq!(rec.unbonding.last().unwrap().amount, Amount::from_wok(2_000));
     let too_much = wallet::build_unstake_part(&chain.state, &faucet(), &faucet_addr(), v, Amount::from_wok(3_001), chain.state.height, chain.now).unwrap();
     assert!(chain.state.check_mempool(&too_much, chain.now).is_err());
@@ -944,4 +947,166 @@ fn the_15_percent_cap_binds_selection_weight() {
     let equal = Chain::with_validators(2, |_| None);
     let w = equal.state.capped_weights();
     assert_eq!(w[0].1, w[1].1);
+}
+
+// ------------------------------------------------------------------ audit of 2026-12-14
+
+/// H1: an address whose coins are all bonded (the dev genesis validator's reward address holds
+/// 100 M staked and nothing liquid) can still turn restaking off and unstake: the fee comes out
+/// of its stake. With liquid coins the stake-paid form is refused.
+#[test]
+fn a_fully_staked_address_pays_its_fee_from_stake() {
+    let mut chain = Chain::new();
+    let v = chain.state.committee[0].id;
+    let rk = WalletKeys::from_seeds([0x11; 32], [0x12; 32]);
+    let reward = chain.state.validators[&v].reward_address;
+    assert_eq!(chain.state.balance(&reward).0, Amount::ZERO, "nothing liquid");
+    let staked = chain.state.stakes[&reward].amount;
+    let tx = wallet::build_set_compound(&chain.state, &rk, &reward, false, chain.state.height, chain.now).unwrap();
+    assert!(matches!(tx.action, Some(Action::FromStake { .. })), "the builder falls back to the stake");
+    let fee = tx.fee;
+    chain.commit(vec![tx]).unwrap();
+    assert!(!chain.state.stakes[&reward].compound());
+    assert!(chain.state.stakes[&reward].amount.0 <= staked.0 - fee.0 + chain.state.fees_paid.0, "the fee left the stake");
+    assert_eq!(chain.state.supply_now(), chain.state.total_supply);
+    // A forged signature is refused.
+    let mut bad = wallet::build_set_compound(&chain.state, &rk, &reward, true, chain.state.height, chain.now).unwrap();
+    if let Some(Action::FromStake { sig, .. }) = &mut bad.action {
+        sig[10] ^= 1;
+    }
+    assert!(chain.state.check_mempool(&bad, chain.now).is_err());
+    // Once it holds liquid coins, the ordinary path is required.
+    chain.send(&faucet(), reward, Amount::from_wok(10), false).unwrap();
+    let tx = wallet::build_from_stake(&chain.state, &rk, &reward, Action::SetCompound { on: true }, None, chain.state.height, chain.now).unwrap();
+    assert!(chain.state.check_mempool(&tx, chain.now).is_err(), "liquid coins pay the fee");
+}
+
+#[test]
+fn a_fully_staked_delegator_can_unstake() {
+    let mut chain = Chain::with_validators(4, |_| None);
+    let who = user(61);
+    let a = addr(&who, AddressKind::Direct);
+    chain.send(&faucet(), a, Amount::from_wok(2_000), false).unwrap();
+    let v = *chain.state.validators.keys().next().unwrap();
+    // Stake everything but the fee.
+    let all = chain.state.balance(&a).0;
+    let mut s = all.0 as u128 * 10_000 / 10_005;
+    let tx = loop {
+        if let Ok(tx) = wallet::build_stake(&chain.state, &who, &a, v, Amount(s as u64), chain.state.height, chain.now) {
+            break tx;
+        }
+        s -= 1_000;
+    };
+    chain.commit(vec![tx]).unwrap();
+    assert!(chain.state.balance(&a).0 < consensus::MIN_FEE, "nothing left to pay a fee");
+    let tx = wallet::build_unstake(&chain.state, &who, &a, v, chain.state.height, chain.now).unwrap();
+    assert!(matches!(tx.action, Some(Action::FromStake { .. })));
+    chain.commit(vec![tx]).unwrap();
+    let rec = &chain.state.stakes[&a];
+    assert!(rec.delegations.get(&v).is_none(), "the whole delegation left");
+    assert!(rec.unbonding.last().unwrap().amount.0 > 0);
+    assert_eq!(chain.state.supply_now(), chain.state.total_supply);
+}
+
+/// H2: a seat's committee share is split: commission and the operator's own part in the block,
+/// the delegators' part paid at the end of the epoch.
+#[test]
+fn delegators_share_the_committee_fees() {
+    let mut chain = Chain::new();
+    let v = chain.state.committee[0].id;
+    let who = user(62);
+    let a = addr(&who, AddressKind::Direct);
+    chain.send(&faucet(), a, Amount::from_wok(2_000), false).unwrap();
+    let op_stake = chain.state.validators[&v].stake.0;
+    // Fund a large delegator through many small sends would be slow: give the delegator weight by
+    // staking with a large genesis-funded address instead (the faucet itself).
+    let tx = wallet::build_stake(&chain.state, &faucet(), &faucet_addr(), v, Amount(op_stake / 3), chain.state.height, chain.now).unwrap();
+    chain.commit(vec![tx]).unwrap();
+    let tx = wallet::build_stake(&chain.state, &who, &a, v, Amount::from_wok(1_000), chain.state.height, chain.now).unwrap();
+    chain.commit(vec![tx]).unwrap();
+    for i in 0..3 {
+        chain.send(&faucet(), addr(&user(70 + i), AddressKind::Direct), Amount::from_wok(4_000), false).unwrap();
+    }
+    let pool = chain.state.validators[&v].delegator_pool;
+    assert!(pool > Amount::ZERO, "the delegators' part waits in the validator's pool");
+    let before_faucet = holdings(&chain.state, &faucet_addr());
+    let before_small = holdings(&chain.state, &a);
+    chain.now += consensus::EPOCH_MAX_MS;
+    chain.commit(vec![]).unwrap();
+    assert!(chain.state.validators[&v].delegator_pool.0 < 1_000, "paid out, dust left");
+    assert!(holdings(&chain.state, &faucet_addr()) > before_faucet);
+    assert!(holdings(&chain.state, &a) > before_small, "a small delegator is paid too");
+    assert_eq!(chain.state.supply_now(), chain.state.total_supply);
+}
+
+/// H3: a staked genesis allocation earns from the first block and unstakes only as it vests.
+#[test]
+fn a_staked_founder_allocation_earns_while_it_vests() {
+    let mut spec = GenesisSpec::dev();
+    let founder = user(52);
+    let fa = addr(&founder, AddressKind::Direct);
+    spec.allocations[0].amount = Amount(spec.allocations[0].amount.0 - 40_000 * UNIT);
+    spec.allocations.push(GenesisAllocation {
+        address: fa,
+        amount: Amount(40_000 * UNIT),
+        note: "founder".into(),
+        vesting: Some(Vesting { cliff_ms: 365 * DAY, tranches: 4, interval_ms: 30 * DAY }),
+        stake_with: Some(vec![0]),
+    });
+    let (_, state) = genesis::build(&spec).unwrap();
+    let mut chain = Chain { state, now: spec.timestamp_ms + 60_000, ids: vec![IdentityKey::from_seed([0x07; 32])] };
+    let v = chain.state.committee[0].id;
+    assert_eq!(chain.state.stakes[&fa].delegations[&v], Amount(40_000 * UNIT), "staked at genesis");
+    assert_eq!(chain.state.balance(&fa), (Amount::ZERO, Amount::ZERO), "nothing liquid or locked");
+    assert_eq!(chain.state.supply_now(), chain.state.total_supply);
+    for i in 0..3 {
+        chain.send(&faucet(), addr(&user(80 + i), AddressKind::Direct), Amount::from_wok(4_000), false).unwrap();
+    }
+    chain.now += consensus::EPOCH_MAX_MS;
+    chain.commit(vec![]).unwrap();
+    assert!(chain.state.stakes[&fa].amount > Amount(40_000 * UNIT), "it earned fees, restaked");
+    // Before the cliff nothing unstakes.
+    let part = wallet::build_unstake_part(&chain.state, &founder, &fa, v, Amount::from_wok(5_000), chain.state.height, chain.now).unwrap();
+    assert!(chain.state.check_mempool(&part, chain.now).is_err());
+    // After the first tranche (a quarter), 10 000 WOK plus the rewards may leave, not more.
+    chain.now = spec.timestamp_ms + 365 * DAY + 1;
+    chain.commit(vec![]).unwrap();
+    let too_much = wallet::build_unstake_part(&chain.state, &founder, &fa, v, Amount::from_wok(29_000), chain.state.height, chain.now).unwrap();
+    assert!(chain.state.check_mempool(&too_much, chain.now).is_err());
+    let ok = wallet::build_unstake_part(&chain.state, &founder, &fa, v, Amount::from_wok(10_000), chain.state.height, chain.now).unwrap();
+    chain.commit(vec![ok]).unwrap();
+    assert_eq!(chain.state.supply_now(), chain.state.total_supply);
+}
+
+/// The hard fork on a running 1.2 chain: a 1.3 node's mempool already takes protocol 5
+/// transactions (a fee paid from stake included), and its first block switches the chain.
+#[test]
+fn the_first_1_3_block_switches_a_running_chain() {
+    let mut chain = Chain::new();
+    assert_eq!(chain.state.protocol, 4, "the dev genesis is a 1.2 genesis");
+    let v = chain.state.committee[0].id;
+    let rk = WalletKeys::from_seeds([0x11; 32], [0x12; 32]);
+    let reward = chain.state.validators[&v].reward_address;
+    let tx = wallet::build_set_compound(&chain.state, &rk, &reward, false, chain.state.height, chain.now).unwrap();
+    assert!(matches!(tx.action, Some(Action::FromStake { .. })), "a 1.3 wallet uses protocol 5 at once");
+    chain.state.check_mempool(&tx, chain.now).unwrap();
+    let at = chain.now;
+    chain.commit(vec![tx]).unwrap();
+    assert_eq!(chain.state.protocol, wok_core::PROTOCOL);
+    assert_eq!(chain.state.protocol_since_ms, at);
+    assert!(!chain.state.stakes[&reward].compound());
+    chain.send(&faucet(), addr(&user(91), AddressKind::Direct), Amount::from_wok(4_000), false).unwrap();
+    assert_eq!(chain.state.supply_now(), chain.state.total_supply);
+}
+
+/// A 1.2 genesis keeps its hash; one that uses a protocol 5 field gets a new one.
+#[test]
+fn a_1_2_genesis_keeps_its_hash() {
+    let spec = GenesisSpec::dev();
+    let mut v5 = spec.clone();
+    v5.protocol = Some(wok_core::PROTOCOL);
+    assert_ne!(spec.hash(), v5.hash());
+    let mut commission = spec.clone();
+    commission.commission_bps = 500;
+    assert_ne!(spec.hash(), commission.hash());
 }

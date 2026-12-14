@@ -205,6 +205,11 @@ pub struct Validator {
     /// Genesis validators start active in epoch 0.
     #[serde(default)]
     pub active_epoch: u64,
+    /// Delegators' part of this validator's committee fees, collected block by block and paid
+    /// at the end of the epoch to every delegation but the operator's own, pro rata
+    /// (`ChainState::distribute_delegator_pools`). Part of the supply.
+    #[serde(default)]
+    pub delegator_pool: Amount,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -224,6 +229,10 @@ pub struct Stake {
     pub unbonding: Vec<Unbonding>,
     /// Genesis vesting: a delegation that cannot be unstaked before this time.
     pub locked_until: BTreeMap<[u8; 32], u64>,
+    /// Genesis vesting of a staked allocation (the founder's): the delegation earns from the
+    /// first block, and only the tranches already released may be unstaked.
+    #[serde(default)]
+    pub vesting: BTreeMap<[u8; 32], StakeVesting>,
     /// Take fee rewards liquid instead of restaking them. Restaking is the default (the owner's
     /// decision of 2026-12-13); `Action::SetCompound { on: false }` opts out, `on: true` opts back in.
     #[serde(default)]
@@ -234,6 +243,40 @@ impl Stake {
     /// Fee rewards paid to this address are restaked (the default) rather than paid liquid.
     pub fn compound(&self) -> bool {
         !self.liquid
+    }
+
+    /// How much of the delegation to `validator` may not be unstaked yet at `now_ms`.
+    pub fn locked(&self, validator: &[u8; 32], now_ms: u64) -> Amount {
+        let held = self.delegations.get(validator).copied().unwrap_or(Amount::ZERO);
+        if self.locked_until.get(validator).map(|u| now_ms < *u).unwrap_or(false) {
+            return held;
+        }
+        let vesting = self.vesting.get(validator).map(|v| v.locked_at(now_ms)).unwrap_or(Amount::ZERO);
+        Amount(vesting.0.min(held.0))
+    }
+}
+
+/// A staked genesis allocation released in tranches: tranche k (of `tranches`) becomes
+/// unstakable at `first_unlock_ms + k × interval_ms`. Rewards restaked on top of it are never
+/// locked.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StakeVesting {
+    pub amount: Amount,
+    pub first_unlock_ms: u64,
+    pub tranches: u32,
+    pub interval_ms: u64,
+}
+
+impl StakeVesting {
+    /// The part of `amount` still locked at `now_ms`.
+    pub fn locked_at(&self, now_ms: u64) -> Amount {
+        if self.tranches == 0 || now_ms < self.first_unlock_ms {
+            return if self.tranches == 0 { Amount::ZERO } else { self.amount };
+        }
+        let released = ((now_ms - self.first_unlock_ms) / self.interval_ms.max(1) + 1).min(self.tranches as u64);
+        let each = self.amount.0 / self.tranches as u64;
+        let unlocked = if released == self.tranches as u64 { self.amount.0 } else { each * released };
+        Amount(self.amount.0 - unlocked)
     }
 }
 
@@ -321,6 +364,8 @@ pub struct SpendPlan {
     pub stake_op: Option<StakeOp>,
     pub fee: Amount,
     pub fee_from_reserve: Amount,
+    /// For a stake-paid action (`Action::FromStake`): the delegation the fee comes out of.
+    pub fee_from_stake: Option<[u8; 32]>,
     pub input_total: Amount,
     pub output_total: Amount,
 }
@@ -392,14 +437,24 @@ pub fn validator_key(id: &[u8; 32]) -> [u8; 32] {
     *id
 }
 pub fn validator_leaf(v: &Validator) -> Hash32 {
-    state_hash::leaf(b"wok/validator/v3", &bincode::serialize(v).expect("validator"))
+    // A validator with an empty delegator pool is committed exactly as protocol 4 committed it,
+    // so every root of a pre-fork chain is unchanged under a protocol 5 node; a non-empty pool
+    // (which only protocol 5 can create) is committed under its own tag.
+    if v.delegator_pool == Amount::ZERO {
+        return state_hash::leaf(b"wok/validator/v3", &bincode::serialize(&crate::legacy::ValidatorV4::from(v)).expect("validator"));
+    }
+    state_hash::leaf(b"wok/validator/v5", &bincode::serialize(v).expect("validator"))
 }
 pub fn stake_key(a: &Address) -> [u8; 32] {
     let bytes = bincode::serialize(a).expect("address");
     Hash32::tagged(b"wok/stake-key/v1", &[&bytes]).0
 }
 pub fn stake_leaf(a: &Address, s: &Stake) -> Hash32 {
-    state_hash::leaf(b"wok/stake/v3", &bincode::serialize(&(a, s)).expect("stake"))
+    // As for validators: no vesting schedule, the protocol 4 encoding and tag.
+    if s.vesting.is_empty() {
+        return state_hash::leaf(b"wok/stake/v3", &bincode::serialize(&(a, crate::legacy::StakeV4::from(s))).expect("stake"));
+    }
+    state_hash::leaf(b"wok/stake/v5", &bincode::serialize(&(a, s)).expect("stake"))
 }
 
 impl StateTrees {
@@ -444,6 +499,9 @@ pub struct ChainState {
     pub fees_paid: Amount,
     pub escrow_threshold: Amount,
     pub fee_reserve_bps: u64,
+    /// Operator commission on a committee seat's share (`GenesisSpec::commission_bps`).
+    #[serde(default = "default_commission")]
+    pub commission_bps: u64,
     /// The protocol fee reserve. Funded only from fees and slashing, paid out only to cover a fee,
     /// part of the supply audit.
     pub reserve: Amount,
@@ -490,6 +548,21 @@ pub struct ChainState {
     /// a proof-program change is a scheduled fork rather than a silent disagreement.
     #[serde(default)]
     pub proof_images: BTreeSet<[u32; 8]>,
+    /// The consensus protocol the chain runs (see `crate::PROTOCOL`). Not a root of its own: the
+    /// version of each header, committed in its hash, is what every node agrees on.
+    #[serde(default = "legacy_protocol")]
+    pub protocol: u16,
+    /// Time of the block that moved the chain to `protocol` (0: the chain was born on it).
+    #[serde(default)]
+    pub protocol_since_ms: u64,
+}
+
+fn legacy_protocol() -> u16 {
+    crate::LEGACY_PROTOCOL
+}
+
+fn default_commission() -> u64 {
+    consensus::COMMISSION_BPS
 }
 
 /// What a valid proof of a closed epoch is paid, and which headers it must join.
@@ -505,6 +578,25 @@ pub struct ProverBounty {
 }
 
 impl ChainState {
+    /// True when the chain runs protocol 5 or later.
+    pub fn is_v5(&self) -> bool {
+        self.protocol >= 5
+    }
+
+    /// True when the chain runs protocol 6 (release 1.3.1) or later.
+    pub fn is_v6(&self) -> bool {
+        self.protocol >= 6
+    }
+
+    /// A block of `protocol` at `time_ms`: if it is above the chain's, the chain moves to it for
+    /// good. This is the hard fork.
+    pub fn enter_protocol(&mut self, protocol: u16, time_ms: u64) {
+        if protocol > self.protocol {
+            self.protocol = protocol;
+            self.protocol_since_ms = time_ms;
+        }
+    }
+
     pub fn new(network: u8) -> Self {
         ChainState {
             network,
@@ -521,6 +613,7 @@ impl ChainState {
             fees_paid: Amount::ZERO,
             escrow_threshold: consensus::SPEND_THRESHOLD,
             fee_reserve_bps: consensus::FEE_RESERVE_BPS,
+            commission_bps: consensus::COMMISSION_BPS,
             reserve: Amount::ZERO,
             reserve_day: 0,
             reserve_day_base: Amount::ZERO,
@@ -542,6 +635,8 @@ impl ChainState {
             epoch_opening: Hash32::ZERO,
             provers: BTreeSet::new(),
             proof_images: BTreeSet::new(),
+            protocol: crate::PROTOCOL,
+            protocol_since_ms: 0,
         }
     }
 
@@ -612,7 +707,9 @@ impl ChainState {
             .flat_map(|s| s.unbonding.iter().map(|u| u.amount.0 as u128))
             .sum();
         let bounties: u128 = self.prover_bounties.values().map(|b| b.amount.0 as u128).sum();
+        let delegator_pools: u128 = self.validators.values().map(|v| v.delegator_pool.0 as u128).sum();
         let total = liquid
+            + delegator_pools
             + bonded
             + unbonding
             + self.reserve.0 as u128
@@ -661,7 +758,8 @@ impl ChainState {
     /// Validate without mutating. `now_ms` is the timestamp of the block the transaction would go
     /// into, never the local wall clock: two nodes in different countries must agree.
     pub fn validate(&self, tx: &Tx, height: u64, now_ms: u64) -> Result<SpendPlan> {
-        if tx.version != crate::PROTOCOL_VERSION {
+        // Only transactions of the chain's protocol: after a fork the older form is refused.
+        if crate::protocol_of(tx.version) != self.protocol {
             return Err(Error::Version(tx.version));
         }
         if tx.network != self.network {
@@ -688,6 +786,12 @@ impl ChainState {
             return Err(Error::Invalid("transaction too large".into()));
         }
         let msg = crate::tx::signing_message(&tx.txid());
+        if matches!(tx.action, Some(Action::FromStake { .. })) && !self.is_v5() {
+            return Err(Error::Invalid("fees paid from stake start with protocol 5".into()));
+        }
+        if tx.inputs.is_empty() && matches!(tx.action, Some(Action::FromStake { .. })) {
+            return self.validate_from_stake(tx, now_ms, &msg);
+        }
         if tx.inputs.is_empty() {
             return self.validate_inputless_freeze(tx, height, now_ms, &msg);
         }
@@ -961,6 +1065,7 @@ impl ChainState {
                                 jailed: false,
                                 entity: None,
                                 active_epoch: self.epoch,
+                                delegator_pool: Amount::ZERO,
                             },
                         });
                     }
@@ -970,10 +1075,8 @@ impl ChainState {
                         if amount == Amount::ZERO {
                             return Err(Error::Invalid("nothing staked with this validator".into()));
                         }
-                        if let Some(until) = rec.locked_until.get(validator) {
-                            if now_ms < *until {
-                                return Err(Error::Invalid("this stake is vesting and cannot be unstaked yet".into()));
-                            }
+                        if rec.locked(validator, now_ms) > Amount::ZERO {
+                            return Err(Error::Invalid("this stake is vesting and cannot be unstaked yet".into()));
                         }
                         stake_op = Some(StakeOp::Unstake { validator: *validator, amount });
                     }
@@ -983,10 +1086,8 @@ impl ChainState {
                         if *amount == Amount::ZERO || *amount > held {
                             return Err(Error::Invalid("unstake amount out of range".into()));
                         }
-                        if let Some(until) = rec.locked_until.get(validator) {
-                            if now_ms < *until {
-                                return Err(Error::Invalid("this stake is vesting and cannot be unstaked yet".into()));
-                            }
+                        if held.0 - amount.0 < rec.locked(validator, now_ms).0 {
+                            return Err(Error::Invalid("this stake is vesting: only the released part can be unstaked".into()));
                         }
                         // An operator may not leave its own validator under the minimum bond while
                         // still bonded: it either keeps the bond or unstakes all of it.
@@ -1157,6 +1258,7 @@ impl ChainState {
             stake_op,
             fee: tx.fee,
             fee_from_reserve: Amount(from_reserve),
+            fee_from_stake: None,
             input_total: Amount(input_total),
             output_total: Amount(output_total),
         })
@@ -1196,6 +1298,7 @@ impl ChainState {
             stake_op: Some(StakeOp::Heartbeat { validator, epoch }),
             fee: Amount::ZERO,
             fee_from_reserve: Amount::ZERO,
+            fee_from_stake: None,
             input_total: Amount::ZERO,
             output_total: Amount::ZERO,
         })
@@ -1244,6 +1347,7 @@ impl ChainState {
             stake_op: Some(StakeOp::ProofReward { epoch: claim.epoch, to: claim.reward_to }),
             fee: Amount::ZERO,
             fee_from_reserve: Amount::ZERO,
+            fee_from_stake: None,
             input_total: Amount::ZERO,
             output_total: Amount::ZERO,
         })
@@ -1285,6 +1389,148 @@ impl ChainState {
         }
     }
 
+    /// A staking action whose fee is paid out of the sender's stake (`Action::FromStake`): the
+    /// way out for an address whose coins are all bonded.
+    fn validate_from_stake(&self, tx: &Tx, now_ms: u64, msg: &[u8]) -> Result<SpendPlan> {
+        let Some(Action::FromStake { address, key_ref, sig, recovery_sig, fee_from, action }) = &tx.action else {
+            return Err(Error::Invalid("not a stake-paid action".into()));
+        };
+        if tx.kind != TxKind::Delegate {
+            return Err(Error::Invalid("a stake-paid action is a delegate transaction".into()));
+        }
+        if !tx.outputs.is_empty() || tx.fee_source != FeeSource::Liquid {
+            return Err(Error::Invalid("a stake-paid action has no outputs and pays from stake".into()));
+        }
+        if address.network != self.network {
+            return Err(Error::UnknownNetwork(address.network));
+        }
+        let bundle = tx.keys.get(*key_ref as usize).ok_or(Error::KeyMismatch)?;
+        if bundle.address(self.network, address.kind) != *address {
+            return Err(Error::KeyMismatch);
+        }
+        Self::check_spend(bundle, msg, sig)?;
+        let policy = self.policy(address);
+        let policy_recent = policy.policy_change_ms != 0
+            && now_ms.saturating_sub(policy.policy_change_ms) < COOLOFF_SECS * 1_000;
+        match recovery_sig {
+            Some(rs) => Self::check_recovery(bundle, msg, rs)?,
+            None if policy.frozen || policy_recent => return Err(Error::KeyFrozen),
+            None => {}
+        }
+        let min_fee = consensus::fee_for(Amount::ZERO, tx.size(), false);
+        if tx.fee < min_fee {
+            return Err(Error::FeeTooLow);
+        }
+        let liquid: u64 = self.spendable_of(address, now_ms).iter().map(|u| u.output.amount.0).sum();
+        if liquid >= tx.fee.0 {
+            return Err(Error::Invalid("this address can pay the fee from its liquid coins".into()));
+        }
+        let rec = self.stakes.get(address).ok_or(Error::Invalid("nothing staked".into()))?;
+        let held = rec.delegations.get(fee_from).copied().unwrap_or(Amount::ZERO);
+        if held <= tx.fee {
+            return Err(Error::Invalid("the delegation cannot cover the fee".into()));
+        }
+        let after_fee = Amount(held.0 - tx.fee.0);
+        // A fee taken from an operator's own self-bond must not leave it just below the
+        // eligibility minimum (the same rule the ordinary UnstakePart path enforces). Added in
+        // protocol 6: an earlier chain replays with the rules of its day.
+        let v6 = self.is_v6();
+        let self_bond_check = |validator: &[u8; 32], after: u64| -> Result<()> {
+            if !v6 {
+                return Ok(());
+            }
+            if let Some(v) = self.validators.get(validator) {
+                if v.operator == *address && after > 0 && after < MIN_VALIDATOR_BOND.0 {
+                    return Err(Error::Invalid(format!(
+                        "a validator's self-bond must stay at least {} or go to zero",
+                        MIN_VALIDATOR_BOND
+                    )));
+                }
+            }
+            Ok(())
+        };
+        let stake_op = match action.as_ref() {
+            Action::Unstake { validator } if validator == fee_from => {
+                if rec.locked(validator, now_ms) > Amount::ZERO {
+                    return Err(Error::Invalid("this stake is vesting and cannot be unstaked yet".into()));
+                }
+                if let Some(v) = self.validators.get(validator) {
+                    if v.operator == *address {
+                        self_bond_check(validator, v.self_bond.0.saturating_sub(held.0))?;
+                    }
+                }
+                StakeOp::Unstake { validator: *validator, amount: after_fee }
+            }
+            Action::UnstakePart { validator, amount } if validator == fee_from => {
+                if *amount <= tx.fee || *amount > held {
+                    return Err(Error::Invalid("unstake amount out of range".into()));
+                }
+                if held.0 - amount.0 < rec.locked(validator, now_ms).0 {
+                    return Err(Error::Invalid("this stake is vesting: only the released part can be unstaked".into()));
+                }
+                if let Some(v) = self.validators.get(validator) {
+                    if v.operator == *address {
+                        self_bond_check(validator, v.self_bond.0.saturating_sub(amount.0))?;
+                    }
+                }
+                StakeOp::Unstake { validator: *validator, amount: Amount(amount.0 - tx.fee.0) }
+            }
+            Action::SetCompound { on } => {
+                if rec.compound() == *on {
+                    return Err(Error::Invalid("restaking is already set this way".into()));
+                }
+                if let Some(v) = self.validators.get(fee_from) {
+                    if v.operator == *address {
+                        self_bond_check(fee_from, v.self_bond.0.saturating_sub(tx.fee.0))?;
+                    }
+                }
+                StakeOp::SetCompound(*on)
+            }
+            Action::ProverOptIn { on } => {
+                if self.provers.contains(address) == *on {
+                    return Err(Error::Invalid("prover opt-in is already set this way".into()));
+                }
+                if let Some(v) = self.validators.get(fee_from) {
+                    if v.operator == *address {
+                        self_bond_check(fee_from, v.self_bond.0.saturating_sub(tx.fee.0))?;
+                    }
+                }
+                StakeOp::ProverOptIn(*on)
+            }
+            _ => return Err(Error::Invalid("this action cannot be paid from stake".into())),
+        };
+        Ok(SpendPlan {
+            sender: *address,
+            spends: Vec::new(),
+            created: Vec::new(),
+            freeze: Vec::new(),
+            policy_updates: Vec::new(),
+            stake_op: Some(stake_op),
+            fee: tx.fee,
+            fee_from_reserve: Amount::ZERO,
+            fee_from_stake: Some(*fee_from),
+            input_total: Amount::ZERO,
+            output_total: Amount::ZERO,
+        })
+    }
+
+    /// Take a stake-paid fee out of `sender`'s delegation to `validator`.
+    fn charge_stake_fee(&mut self, sender: Address, validator: &[u8; 32], fee: Amount) -> Result<()> {
+        let mut rec = self.stakes.get(&sender).cloned().ok_or(Error::Invalid("nothing staked".into()))?;
+        let d = rec.delegations.get_mut(validator).ok_or(Error::Invalid("nothing staked".into()))?;
+        *d = d.checked_sub(fee)?;
+        rec.amount = rec.amount.checked_sub(fee)?;
+        self.put_stake(sender, rec);
+        if let Some(mut v) = self.validators.get(validator).cloned() {
+            v.stake = v.stake.checked_sub(fee)?;
+            if v.operator == sender {
+                v.self_bond = Amount(v.self_bond.0.saturating_sub(fee.0));
+            }
+            self.put_validator(v);
+        }
+        Ok(())
+    }
+
     /// A pre-signed `Freeze` with no inputs, broadcast by a watchtower. Its fee comes from the
     /// reserve; it is refused for an address that is already frozen, so it cannot be replayed.
     fn validate_inputless_freeze(&self, tx: &Tx, height: u64, now_ms: u64, msg: &[u8]) -> Result<SpendPlan> {
@@ -1317,6 +1563,7 @@ impl ChainState {
             stake_op: None,
             fee: tx.fee,
             fee_from_reserve: tx.fee,
+            fee_from_stake: None,
             input_total: Amount::ZERO,
             output_total: Amount::ZERO,
         })
@@ -1368,8 +1615,12 @@ impl ChainState {
             entry.frozen = true;
             self.put_policy(*addr, entry);
         }
+        if let Some(validator) = &plan.fee_from_stake {
+            self.charge_stake_fee(plan.sender, validator, plan.fee)?;
+        }
+        let txid = tx.txid();
         if let Some(op) = &plan.stake_op {
-            self.apply_stake_op(plan.sender, op, now_ms)?;
+            self.apply_stake_op(plan.sender, op, height, now_ms, &txid)?;
         }
         if tx.kind == TxKind::Attest {
             // A heartbeat changes one validator field and nothing a wallet shows.
@@ -1383,7 +1634,6 @@ impl ChainState {
                     self.provers.remove(&d);
                 }
             }
-            let txid = tx.txid();
             if bounty.amount.0 > 0 {
                 let op = OutPoint { txid, index: 0 };
                 self.put_utxo(Utxo { outpoint: op, output: Output::immediate(*to, bounty.amount), created_height: height, created_ms: now_ms });
@@ -1410,17 +1660,23 @@ impl ChainState {
             );
             return Ok(());
         }
-        let txid = tx.txid();
         let amount = match (&tx.kind, &plan.stake_op) {
             (TxKind::Transfer, _) => Amount(tx.paid_out(&plan.sender)),
             (_, Some(StakeOp::Stake { amount, .. })) | (_, Some(StakeOp::Unstake { amount, .. })) => *amount,
             (_, Some(StakeOp::Register { validator })) => validator.stake,
+            // A settings change moves no value; its only output is change.
+            (_, Some(StakeOp::SetCompound(_))) | (_, Some(StakeOp::ProverOptIn(_))) => Amount::ZERO,
             _ => plan.output_total,
         };
-        let to = match (&tx.action, &plan.stake_op) {
-            (Some(Action::Stake { validator }), _) | (Some(Action::Unstake { validator }), _) | (Some(Action::UnstakePart { validator, .. }), _) => {
-                self.validators.get(validator).map(|v| v.operator)
-            }
+        // An unstake is recorded from the validator back to the sender, so a wallet shows it as
+        // coming in (into the 30-day unbonding), not as a payment out.
+        let unstake_from = match &plan.stake_op {
+            Some(StakeOp::Unstake { validator, .. }) => self.validators.get(validator).map(|v| v.operator),
+            _ => None,
+        };
+        let to = match &plan.stake_op {
+            Some(StakeOp::Stake { validator, .. }) => self.validators.get(validator).map(|v| v.operator),
+            Some(StakeOp::Unstake { .. }) | Some(StakeOp::SetCompound(_)) | Some(StakeOp::ProverOptIn(_)) => Some(plan.sender),
             _ => tx.outputs.iter().find(|o| o.address != plan.sender).or(tx.outputs.first()).map(|o| o.address),
         };
         let unlock_ms = plan.created.iter().find_map(|u| match u.output.release {
@@ -1448,7 +1704,7 @@ impl ChainState {
                 fee: plan.fee,
                 time_ms: now_ms,
                 status: TxStatus::Confirmed,
-                from: Some(plan.sender),
+                from: Some(unstake_from.unwrap_or(plan.sender)),
                 to,
                 memo: tx.outputs.iter().find_map(|o| o.memo.clone()),
                 memo_kem: tx.outputs.iter().find_map(|o| o.memo_kem.clone()),
@@ -1478,11 +1734,18 @@ impl ChainState {
         Ok(())
     }
 
-    fn apply_stake_op(&mut self, sender: Address, op: &StakeOp, now_ms: u64) -> Result<()> {
+    fn apply_stake_op(&mut self, sender: Address, op: &StakeOp, height: u64, now_ms: u64, txid: &Hash32) -> Result<()> {
         // Validators and stakes are copied out, changed, and written back through the helpers that
         // also update the commitment trees. In-place `get_mut` would leave the tree stale.
         match op {
             StakeOp::Stake { validator, amount } => {
+                // Settle accrued delegator fees under the old share split before the new stake
+                // joins: a delegator who joins just before the epoch boundary cannot claim the
+                // fees earned before it, and one who leaves keeps what it earned (protocol 6).
+                if self.is_v6() {
+                    let settle_id = Hash32::tagged(b"wok/delegator-settle", &[validator, &txid.0]);
+                    self.settle_delegator_pool(validator, height, now_ms, settle_id)?;
+                }
                 let mut v = self.validators.get(validator).cloned().ok_or(Error::Invalid("unknown validator".into()))?;
                 v.stake = v.stake.checked_add(*amount)?;
                 if v.operator == sender {
@@ -1506,13 +1769,27 @@ impl ChainState {
                 self.put_stake(sender, rec);
             }
             StakeOp::Unstake { validator, amount } => {
-                let amount = *amount;
+                // A full unstake takes everything, including delegator fees settled just before it.
+                let full = self
+                    .stakes
+                    .get(&sender)
+                    .and_then(|s| s.delegations.get(validator).copied())
+                    .map(|h| h == *amount)
+                    .unwrap_or(false);
+                // Settle the pool before the leaving delegator's share disappears from the map
+                // (protocol 6).
+                if self.is_v6() {
+                    let settle_id = Hash32::tagged(b"wok/delegator-settle", &[validator, &txid.0]);
+                    self.settle_delegator_pool(validator, height, now_ms, settle_id)?;
+                }
                 let mut rec = self.stakes.get(&sender).cloned().ok_or(Error::Invalid("nothing staked".into()))?;
                 let held = rec.delegations.get(validator).copied().ok_or(Error::Invalid("nothing staked".into()))?;
+                let amount = if full { held } else { *amount };
                 let left = held.checked_sub(amount)?;
                 if left == Amount::ZERO {
                     rec.delegations.remove(validator);
                     rec.locked_until.remove(validator);
+                    rec.vesting.remove(validator);
                 } else {
                     rec.delegations.insert(*validator, left);
                 }
@@ -1558,6 +1835,11 @@ impl ChainState {
     }
 
     /// Credit a coinbase (the committee's part of the block's fees) to the committee, by weight.
+    ///
+    /// Each seat's share belongs to everyone bonded to it. The operator takes `commission_bps`
+    /// of it plus the part earned by its own bond (the delegations held by the operator and the
+    /// reward address), paid in the block. The delegators' part goes into the validator's
+    /// delegator pool and is paid at the end of the epoch (`distribute_delegator_pools`).
     pub fn credit_fees(
         &mut self,
         coinbase: &Hash32,
@@ -1569,10 +1851,95 @@ impl ChainState {
             if *amount == 0 {
                 continue;
             }
-            let v = self.validators.get(id).ok_or(Error::Invalid("fee split names a non-validator".into()))?;
+            let v = self.validators.get(id).ok_or(Error::Invalid("fee split names a non-validator".into()))?.clone();
             let to = v.reward_address;
-            let op = OutPoint { txid: *coinbase, index: i as u32 };
-            self.pay_reward(op, to, *id, Amount(*amount), height, now_ms, RecordClass::Fee)?;
+            if !self.is_v5() {
+                // Protocol 4: the whole share to the reward address, as 1.2 paid it.
+                let op = OutPoint { txid: *coinbase, index: i as u32 };
+                self.pay_reward(op, to, *id, Amount(*amount), height, now_ms, RecordClass::Fee)?;
+                continue;
+            }
+            let commission = (*amount as u128 * self.commission_bps.min(10_000) as u128 / 10_000) as u64;
+            let rest = *amount - commission;
+            let own = self.own_bond(&v);
+            let total = v.stake.0.max(1);
+            let own_part = (rest as u128 * own.min(total) as u128 / total as u128) as u64;
+            let to_delegators = rest - own_part;
+            let operator = commission + own_part;
+            if to_delegators > 0 {
+                let mut v = v.clone();
+                v.delegator_pool = v.delegator_pool.checked_add(Amount(to_delegators))?;
+                self.put_validator(v);
+            }
+            if operator > 0 {
+                let op = OutPoint { txid: *coinbase, index: i as u32 };
+                self.pay_reward(op, to, *id, Amount(operator), height, now_ms, RecordClass::Fee)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Stake bonded to `v` by its own side: the operator's and the reward address's delegations.
+    fn own_bond(&self, v: &Validator) -> u64 {
+        let of = |a: &Address| self.stakes.get(a).and_then(|s| s.delegations.get(&v.id)).map(|d| d.0).unwrap_or(0);
+        if v.operator == v.reward_address {
+            of(&v.operator)
+        } else {
+            of(&v.operator).saturating_add(of(&v.reward_address))
+        }
+    }
+
+    /// Pay one validator's accrued `delegator_pool` to its outside delegations, pro rata to
+    /// their stake at this moment. Called at every delegation change for that validator (so a
+    /// leaving delegator keeps what it earned and a joining one cannot claim earlier fees) and at
+    /// the epoch boundary. What rounds down stays in the pool; a validator with no outside
+    /// delegator left pays the pool to its reward address.
+    fn settle_delegator_pool(&mut self, vid: &[u8; 32], height: u64, now_ms: u64, id: Hash32) -> Result<()> {
+        let Some(v) = self.validators.get(vid).cloned() else { return Ok(()) };
+        let pool = v.delegator_pool.0;
+        if pool == 0 || !self.is_v5() {
+            return Ok(());
+        }
+        let operator = v.operator;
+        let reward = v.reward_address;
+        let shares: Vec<(Address, u64)> = self
+            .stakes
+            .iter()
+            .filter(|(a, _)| **a != operator && **a != reward)
+            .filter_map(|(a, s)| s.delegations.get(vid).filter(|d| d.0 > 0).map(|d| (*a, d.0)))
+            .collect();
+        let total: u128 = shares.iter().map(|s| s.1 as u128).sum();
+        let mut paid = 0u64;
+        if total == 0 {
+            self.pay_reward(OutPoint { txid: id, index: 0 }, reward, *vid, Amount(pool), height, now_ms, RecordClass::Fee)?;
+            paid = pool;
+        } else {
+            for (i, (address, amount)) in shares.into_iter().enumerate() {
+                let part = (pool as u128 * amount as u128 / total) as u64;
+                if part == 0 {
+                    continue;
+                }
+                self.pay_reward(OutPoint { txid: id, index: i as u32 }, address, *vid, Amount(part), height, now_ms, RecordClass::Fee)?;
+                paid += part;
+            }
+        }
+        if let Some(mut v) = self.validators.get(vid).cloned() {
+            v.delegator_pool = Amount(v.delegator_pool.0.saturating_sub(paid));
+            self.put_validator(v);
+        }
+        Ok(())
+    }
+
+    /// End of epoch: pay every validator's delegator pool to the delegations bonded to it at
+    /// that moment (the operator's own excluded, it was paid in the block), pro rata.
+    pub fn distribute_delegator_pools(&mut self, height: u64, now_ms: u64) -> Result<()> {
+        if !self.is_v5() {
+            return Ok(());
+        }
+        let ids: Vec<[u8; 32]> = self.validators.values().filter(|v| v.delegator_pool.0 > 0).map(|v| v.id).collect();
+        for vid in ids {
+            let id = Hash32::tagged(b"wok/delegator-reward", &[&vid, &height.to_le_bytes()]);
+            self.settle_delegator_pool(&vid, height, now_ms, id)?;
         }
         Ok(())
     }
@@ -1685,13 +2052,17 @@ impl ChainState {
             let mut rec = stake;
             rec.unbonding.retain(|u| {
                 if now_ms >= u.unlock_ms {
-                    due.push((address, u.amount));
+                    // A slashed-to-zero unbonding entry must not create a zero-value UTXO
+                    // (protocol 6; earlier chains keep the old behaviour on replay).
+                    if u.amount.0 > 0 || !self.is_v6() {
+                        due.push((address, u.amount));
+                    }
                     false
                 } else {
                     true
                 }
             });
-            if rec.amount == Amount::ZERO && rec.unbonding.is_empty() && rec.locked_until.is_empty() && !rec.liquid {
+            if rec.amount == Amount::ZERO && rec.unbonding.is_empty() && rec.locked_until.is_empty() && rec.vesting.is_empty() && !rec.liquid {
                 empty.push(address);
             } else {
                 touched.push((address, rec));
@@ -1722,6 +2093,11 @@ impl ChainState {
         let mut self_bond_cut = 0u64;
         let mut changes: Vec<(Address, Stake)> = Vec::new();
         for (address, rec) in self.stakes.iter() {
+            // Only the records bonded or unbonding to this validator change; the rest are left
+            // alone rather than rewritten into the stake tree.
+            if !rec.delegations.contains_key(validator) && !rec.unbonding.iter().any(|u| &u.validator == validator) {
+                continue;
+            }
             let mut rec = rec.clone();
             if let Some(d) = rec.delegations.get_mut(validator) {
                 let c = cut(*d);
@@ -1764,9 +2140,8 @@ impl ChainState {
             .collect()
     }
 
-    /// Selection weight: stake capped at `MAX_STAKE_SHARE_BPS` of eligible stake (but never below
-    /// an equal share, so a network of a few validators still works), then bent by the
-    /// diminishing-returns curve of `consensus::reward_weight`.
+    /// Selection weight: stake capped at `MAX_STAKE_SHARE_BPS` of eligible stake, linear below the
+    /// cap (`consensus::reward_weight`). There is no equal-share floor and no curve.
     pub fn capped_weights(&self) -> Vec<(&Validator, u64)> {
         let eligible = self.eligible();
         if eligible.is_empty() {
@@ -1955,7 +2330,11 @@ impl ChainState {
             &self.provers,
             &self.proof_images,
         ));
-        state_hash::leaf(b"wok/globals/v3", &bincode::serialize(&globals).expect("globals"))
+        if !self.is_v5() {
+            // Protocol 4: the commission is not a rule yet, and not committed.
+            return state_hash::leaf(b"wok/globals/v3", &bincode::serialize(&globals).expect("globals"));
+        }
+        state_hash::leaf(b"wok/globals/v5", &bincode::serialize(&(globals, self.commission_bps)).expect("globals"))
     }
 
     /// Remove node-local records older than the body window.
@@ -2011,8 +2390,16 @@ impl ChainState {
     }
 
     /// Mempool rule: the same validation a block would run, against the head.
+    /// The next block this node writes is in this release's protocol, so the mempool checks
+    /// against it, even on a chain that has not forked to it yet.
     pub fn check_mempool(&self, tx: &Tx, now_ms: u64) -> Result<()> {
-        self.validate(tx, self.height + 1, now_ms.max(self.head_time_ms + 1)).map(|_| ())
+        let t = now_ms.max(self.head_time_ms + 1);
+        if self.protocol >= crate::PROTOCOL {
+            return self.validate(tx, self.height + 1, t).map(|_| ());
+        }
+        let mut next = self.clone();
+        next.enter_protocol(crate::PROTOCOL, t);
+        next.validate(tx, self.height + 1, t).map(|_| ())
     }
 }
 

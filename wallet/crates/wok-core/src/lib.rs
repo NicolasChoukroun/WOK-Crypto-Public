@@ -20,6 +20,7 @@ pub mod error;
 pub mod genesis;
 pub mod hash;
 pub mod keys;
+pub mod legacy;
 pub mod memo;
 pub mod mnemonic;
 pub mod sparse;
@@ -39,8 +40,42 @@ pub use mnemonic::SeedPhrase;
 pub use state::{ChainState, CommitteeMember, KeyPolicy, OutPoint, TxRecord, Utxo};
 pub use tx::{Action, FeeSource, Input, Output, Release, Tx, TxKind};
 
-/// Wire and transaction format version.
+/// The consensus protocol this release runs. Every hard fork raises it by one, and it is written
+/// as the version of every header and transaction this release produces (and announced at the
+/// handshake). How a fork rolls out, for every fork:
+///
+/// - The chain records the protocol it runs (`ChainState::protocol`). A block written in a higher
+///   protocol than the chain's, but not above this release's, moves the chain to it for good
+///   (`ChainState::enter_protocol`); that block is the fork. Rules new in protocol N are gated on
+///   `state.protocol >= N`, so a node replays the history before a fork on the rules of its day.
+/// - From the fork block on, a block or transaction of an older protocol is refused by
+///   consensus. Before it, a new node's mempool already takes only the new protocol, so its first
+///   block is the fork; old blocks from old producers are still valid, which keeps the chain
+///   running while validators upgrade (the fork needs a quorum of upgraded validators).
+/// - The handshake takes peers at or above the chain's protocol. A node meeting a peer whose
+///   protocol is above its own marks itself outdated, and its wallet stops and asks for the new
+///   version. After the fork block, peers of an older protocol are turned away.
+/// - The fork is complete one body window (30 days) later, when no node holds a transaction of
+///   the older protocol any more (archive nodes drop them too); wallets count down to it.
+/// Protocol 5 was release 1.3.0. Protocol 6 (release 1.3.1) gated the follow-up fixes: the
+/// FromStake self-bond rule, delegator-pool settlement at every delegation change, the base pool
+/// paid before the delegator pools, and jailed validators excluded from the committee split.
+pub const PROTOCOL: u16 = 6;
+/// Header and transaction version written by release 1.2 and earlier, which ran protocol 4.
 pub const PROTOCOL_VERSION: u16 = 1;
+/// The protocol a release up to 1.2 ran, the one version 1 stands for.
+pub const LEGACY_PROTOCOL: u16 = 4;
+
+/// The protocol a header or transaction version stands for.
+pub fn protocol_of(version: u16) -> u16 {
+    if version == PROTOCOL_VERSION {
+        LEGACY_PROTOCOL
+    } else {
+        version
+    }
+}
+/// Historical protocol number checks are written against the chain's state so a node can replay
+/// the history before a fork under the rules of its day (protocol 4 = 1.2, 5 = 1.3.0, 6 = 1.3.1).
 /// Main network id, mixed into every address and every signed message.
 pub const NETWORK_MAIN: u8 = 1;
 /// Test network id. Wallets on a different id can never talk to the main network by accident.

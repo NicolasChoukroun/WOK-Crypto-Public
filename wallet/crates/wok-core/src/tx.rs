@@ -5,7 +5,7 @@ use crate::amount::Amount;
 use crate::error::{Error, Result};
 use crate::hash::Hash32;
 use crate::keys::{SignatureBytes, PublicKeyBundle};
-use crate::{CTX_TX, PROTOCOL_VERSION};
+use crate::{CTX_TX, PROTOCOL};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[repr(u8)]
@@ -182,6 +182,22 @@ pub enum Action {
     /// The epoch STARK for `claim.epoch`, claiming that epoch's bounty for `claim.reward_to`.
     /// `receipt` is the RISC Zero succinct receipt whose journal is `claim`.
     EpochProof { claim: crate::epoch_proof::EpochClaim, receipt: Vec<u8> },
+    /// A staking action paid from stake, for an address whose coins are all bonded: without it,
+    /// an address with nothing liquid could never unstake or turn restaking off. A `Delegate`
+    /// with no inputs and no outputs; `keys[key_ref]` must hash to `address`, `sig` is that
+    /// address's spend signature over the transaction id, and `recovery_sig` its recovery
+    /// signature when the address is frozen or inside a policy cool-off. `action` is `Unstake`,
+    /// `UnstakePart`, `SetCompound` or `ProverOptIn`. The fee comes out of the delegation to
+    /// `fee_from` (for an unstake, out of the amount unstaked). Refused when the address holds
+    /// enough liquid coin to pay the fee the ordinary way.
+    FromStake {
+        address: Address,
+        key_ref: u8,
+        sig: Vec<u8>,
+        recovery_sig: Option<Vec<u8>>,
+        fee_from: [u8; 32],
+        action: Box<Action>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -207,7 +223,7 @@ pub struct Tx {
 impl Tx {
     pub fn new(kind: TxKind, network: u8) -> Self {
         Tx {
-            version: PROTOCOL_VERSION,
+            version: PROTOCOL,
             kind,
             network,
             keys: Vec::new(),
@@ -233,6 +249,10 @@ impl Tx {
         match &mut copy.action {
             Some(Action::TrustSelf { sig, .. }) | Some(Action::Freeze { sig, .. }) | Some(Action::Heartbeat { sig, .. }) => {
                 sig.clear()
+            }
+            Some(Action::FromStake { sig, recovery_sig, .. }) => {
+                sig.clear();
+                *recovery_sig = None;
             }
             _ => {}
         }
@@ -313,6 +333,22 @@ impl Tx {
             input.recovery_sig = Some(recovery.clone());
         }
         Ok(())
+    }
+
+    /// Sign a `FromStake` action with `keys`' spend key, and with its recovery key too when
+    /// `with_recovery` (a frozen address, or one inside a policy cool-off).
+    pub fn sign_from_stake(&mut self, keys: &crate::keys::WalletKeys, with_recovery: bool) -> Result<()> {
+        let msg = signing_message(&self.txid());
+        let spend = keys.sign_spend(CTX_TX, &msg)?;
+        let recovery = if with_recovery { Some(keys.sign_recovery(CTX_TX, &msg)?) } else { None };
+        match &mut self.action {
+            Some(Action::FromStake { sig, recovery_sig, .. }) => {
+                *sig = spend;
+                *recovery_sig = recovery;
+                Ok(())
+            }
+            _ => Err(Error::Invalid("this is not a stake-paid action".into())),
+        }
     }
 
     /// Fill the signature inside a `TrustSelf` or `Freeze` action with `keys`' recovery key. The

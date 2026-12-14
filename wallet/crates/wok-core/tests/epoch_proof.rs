@@ -87,6 +87,8 @@ pub fn record(epochs: usize, blocks_per_epoch: usize, per_block: usize) -> Recor
             // Every transfer in a block spends a different coin: the faucet pays the previous
             // payees forward so the block holds several independent signatures.
             let mut scratch = st.clone();
+            // The block these go into is a protocol 5 block (the first one is the fork).
+            scratch.enter_protocol(wok_core::PROTOCOL, now);
             for _ in 0..per_block {
                 let to = addr(&user(payee));
                 payee = payee % 90 + 1;
@@ -131,8 +133,15 @@ fn commit(st: &mut ChainState, ids: &[IdentityKey], txs: Vec<Tx>, now: u64) -> w
     Ok(block)
 }
 
-/// Test stand-in for the STARK verifier: a receipt is "valid" when it reads `ok`.
-fn fake_verifier(_claim: &EpochClaim, receipt: &[u8], _allowed: &[[u32; 8]]) -> wok_core::Result<()> {
+/// Set by `fake_verifier` when consensus hands it exactly the id set `[7, 0, …]`.
+static SAW_GENESIS_IDS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Test stand-in for the STARK verifier: a receipt is "valid" when it reads `ok`. The verifier is
+/// installed once per process, so every test shares this one, whichever runs first.
+fn fake_verifier(_claim: &EpochClaim, receipt: &[u8], allowed: &[[u32; 8]]) -> wok_core::Result<()> {
+    if allowed == [[7u32, 0, 0, 0, 0, 0, 0, 0]] {
+        SAW_GENESIS_IDS.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     if receipt == b"ok" {
         Ok(())
     } else {
@@ -185,14 +194,7 @@ fn the_first_valid_proof_earns_the_epoch_bounty() {
 /// This is what turns a guest upgrade into a scheduled fork rather than a silent split.
 #[test]
 fn the_accepted_proof_image_ids_are_committed_state() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    static SEEN: AtomicBool = AtomicBool::new(false);
-    fn listing_verifier(_c: &EpochClaim, receipt: &[u8], allowed: &[[u32; 8]]) -> wok_core::Result<()> {
-        // The verifier is handed exactly what genesis recorded.
-        SEEN.store(allowed == [[7u32, 0, 0, 0, 0, 0, 0, 0]], Ordering::Relaxed);
-        if receipt == b"ok" { Ok(()) } else { Err(wok_core::Error::Invalid("bad".into())) }
-    }
-    set_proof_verifier(listing_verifier);
+    set_proof_verifier(fake_verifier);
     let mut rec = record(1, 2, 1);
     let ids = validators();
     rec.state.proof_images.insert([7, 0, 0, 0, 0, 0, 0, 0]);
@@ -205,7 +207,8 @@ fn the_accepted_proof_image_ids_are_committed_state() {
     rec.now += 61_000;
     let claim = run_epoch(rec.witness(0)).unwrap();
     commit(&mut rec.state, &ids, vec![claim_tx(claim, b"ok")], rec.now).unwrap();
-    assert!(SEEN.load(Ordering::Relaxed), "consensus passed the genesis id set to the verifier");
+    // The verifier is handed exactly what genesis recorded.
+    assert!(SAW_GENESIS_IDS.load(std::sync::atomic::Ordering::Relaxed), "consensus passed the genesis id set to the verifier");
 }
 
 #[test]

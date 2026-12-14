@@ -24,6 +24,13 @@ pub struct GenesisAllocation {
     /// tranche early is invalid, which is what the tokenomics document promises.
     #[serde(default)]
     pub vesting: Option<Vesting>,
+    /// Stake the allocation from the first block instead of paying it out: the amount is
+    /// delegated, split evenly, to these validators (indices into `GenesisSpec::validators`), so
+    /// it earns fees from genesis. With `vesting`, the schedule then governs what may be
+    /// unstaked (tranche k from `genesis + cliff_ms + k × interval_ms`) instead of what may be
+    /// spent. This is how the founder allocation is "staked from day 1".
+    #[serde(default)]
+    pub stake_with: Option<Vec<u32>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -66,12 +73,29 @@ pub struct GenesisSpec {
     /// both the old and the new id, so proofs of either verify during the transition.
     #[serde(default)]
     pub proof_images: Vec<[u32; 8]>,
+    /// Operator commission on a committee seat's share, in basis points, for every validator.
+    #[serde(default = "default_commission")]
+    pub commission_bps: u64,
+    /// The protocol the chain is born on. Absent in a 1.2 genesis, which is protocol 4.
+    #[serde(default)]
+    pub protocol: Option<u16>,
     pub allocations: Vec<GenesisAllocation>,
     pub validators: Vec<GenesisValidator>,
 }
 
 fn default_threshold() -> Amount {
     crate::consensus::SPEND_THRESHOLD
+}
+
+/// The protocol a chain built from this genesis starts on. A 1.2 genesis (no such field) is
+/// protocol 4, so its genesis block and its history are exactly 1.2's; the first block a newer
+/// node writes is the fork.
+pub fn genesis_protocol(spec: &GenesisSpec) -> u16 {
+    spec.protocol.unwrap_or(crate::LEGACY_PROTOCOL)
+}
+
+fn default_commission() -> u64 {
+    crate::consensus::COMMISSION_BPS
 }
 
 fn default_reserve_bps() -> u64 {
@@ -95,8 +119,54 @@ impl GenesisSpec {
         Ok(Amount(sum))
     }
 
+    /// Check every genesis parameter that a rule divides by or branches on, so a malformed
+    /// genesis file is rejected at load instead of producing an invalid first block.
+    pub fn validate(&self) -> Result<()> {
+        self.total()?;
+        if self.escrow_threshold == Amount::ZERO {
+            return Err(Error::Genesis("escrow_threshold must be positive".into()));
+        }
+        if self.fee_reserve_bps > 10_000 {
+            return Err(Error::Genesis("fee_reserve_bps above 100 %".into()));
+        }
+        if self.commission_bps > 10_000 {
+            return Err(Error::Genesis("commission_bps above 100 %".into()));
+        }
+        if let Some(p) = self.protocol {
+            if p < crate::LEGACY_PROTOCOL || p > crate::PROTOCOL {
+                return Err(Error::Genesis(format!("genesis protocol {p} is not supported by this release")));
+            }
+        }
+        for (i, a) in self.allocations.iter().enumerate() {
+            if a.address.network != self.network {
+                return Err(Error::Genesis(format!("allocation {i} address belongs to another network")));
+            }
+            if let Some(v) = &a.vesting {
+                if v.tranches == 0 || v.interval_ms == 0 {
+                    return Err(Error::Genesis(format!("allocation {i} needs tranches and a positive interval")));
+                }
+            }
+            if let Some(targets) = &a.stake_with {
+                if targets.is_empty() || targets.iter().any(|t| *t as usize >= self.validators.len()) {
+                    return Err(Error::Genesis(format!("allocation {i} names an unknown validator")));
+                }
+            }
+        }
+        for (i, v) in self.validators.iter().enumerate() {
+            if v.reward.network != self.network {
+                return Err(Error::Genesis(format!("validator {i} reward address belongs to another network")));
+            }
+        }
+        Ok(())
+    }
+
     pub fn hash(&self) -> Hash32 {
-        Hash32::tagged(b"wok/genesis/v1", &[&bincode::serialize(self).expect("spec")])
+        // A genesis that uses nothing protocol 5 added keeps the hash release 1.2 gave it, so an
+        // existing network, its chain files and its peers are still recognised.
+        if let Some(v4) = crate::legacy::genesis_v4_bytes(self) {
+            return Hash32::tagged(b"wok/genesis/v1", &[&v4]);
+        }
+        Hash32::tagged(b"wok/genesis/v5", &[&bincode::serialize(self).expect("spec")])
     }
 
     /// The development network: one validator, and a faucet whose seed is published in
@@ -116,11 +186,14 @@ impl GenesisSpec {
             escrow_threshold: crate::consensus::SPEND_THRESHOLD,
             fee_reserve_bps: crate::consensus::FEE_RESERVE_BPS,
             proof_images: Vec::new(),
+            commission_bps: crate::consensus::COMMISSION_BPS,
+            protocol: None,
             allocations: vec![GenesisAllocation {
                 address: faucet,
                 amount: Amount(900_000_000 * UNIT),
                 note: "development faucet".into(),
                 vesting: None,
+                stake_with: None,
             }],
             validators: vec![GenesisValidator {
                 pubkey: validator_identity.public_bytes(),
@@ -132,9 +205,9 @@ impl GenesisSpec {
         }
     }
 
-    /// The test network: the public launch allocation from the tokenomics document, with no
-    /// private key anywhere in this repository. Spending from these addresses needs operator
-    /// keys, so a test network is funded from its own faucet, not from here.
+    /// A test network whose whole supply is the given validators' stake. It carries no
+    /// allocation and no private key from this repository; a real test or main network is
+    /// written by `wok-node genesis`, which adds the treasury and the staked founder allocation.
     pub fn test(validators: Vec<GenesisValidator>) -> Self {
         GenesisSpec {
             network: NETWORK_TEST,
@@ -143,6 +216,8 @@ impl GenesisSpec {
             escrow_threshold: crate::consensus::SPEND_THRESHOLD,
             fee_reserve_bps: crate::consensus::FEE_RESERVE_BPS,
             proof_images: Vec::new(),
+            commission_bps: crate::consensus::COMMISSION_BPS,
+            protocol: Some(crate::PROTOCOL),
             allocations: Vec::new(),
             validators,
         }
@@ -150,7 +225,7 @@ impl GenesisSpec {
 
     pub fn from_json(text: &str) -> Result<Self> {
         let spec: GenesisSpec = serde_json::from_str(text).map_err(|e| Error::Genesis(e.to_string()))?;
-        spec.total()?;
+        spec.validate()?;
         Ok(spec)
     }
 
@@ -162,15 +237,19 @@ impl GenesisSpec {
 /// Build the genesis block and the state it starts from. The allocation id is derived from the
 /// spec, not from the block hash, so the outpoints exist before the header is hashed.
 pub fn build(spec: &GenesisSpec) -> Result<(Block, ChainState)> {
+    spec.validate()?;
     let supply = spec.total()?;
     let mut state = ChainState::new(spec.network);
     state.escrow_threshold = spec.escrow_threshold;
     state.fee_reserve_bps = spec.fee_reserve_bps;
+    state.commission_bps = spec.commission_bps;
+    state.protocol = genesis_protocol(spec);
+    state.protocol_since_ms = 0;
     state.proof_images = spec.proof_images.iter().copied().collect();
     let alloc_id = Hash32::tagged(b"wok/genesis-alloc", &[&spec.hash().0]);
     let mut index = 0u32;
     for allocation in &spec.allocations {
-        if allocation.amount == Amount::ZERO {
+        if allocation.amount == Amount::ZERO || allocation.stake_with.is_some() {
             continue;
         }
         if allocation.address.network != spec.network {
@@ -226,6 +305,7 @@ pub fn build(spec: &GenesisSpec) -> Result<(Block, ChainState)> {
                 jailed: false,
                 entity: v.entity.clone(),
                 active_epoch: 0,
+                delegator_pool: Amount::ZERO,
             },
         );
         // The stake belongs to the reward address, which can unstake it (after any lock).
@@ -236,6 +316,49 @@ pub fn build(spec: &GenesisSpec) -> Result<(Block, ChainState)> {
         if let Some(until) = v.locked_until_ms {
             rec.locked_until.insert(id, until);
         }
+    }
+    // Staked allocations: delegated from the first block, released by their schedule.
+    let ids: Vec<[u8; 32]> = spec.validators.iter().map(|v| Hash32::tagged(b"wok/validator/v1", &[&v.pubkey]).0).collect();
+    for allocation in &spec.allocations {
+        let Some(targets) = &allocation.stake_with else { continue };
+        if allocation.amount == Amount::ZERO {
+            continue;
+        }
+        if allocation.address.network != spec.network {
+            return Err(Error::Genesis("an allocation address belongs to another network".into()));
+        }
+        if targets.is_empty() {
+            return Err(Error::Genesis("a staked allocation names no validator".into()));
+        }
+        if let Some(v) = &allocation.vesting {
+            if v.tranches == 0 {
+                return Err(Error::Genesis("vesting needs at least one tranche".into()));
+            }
+        }
+        let n = targets.len() as u64;
+        let each = allocation.amount.0 / n;
+        for (k, index) in targets.iter().enumerate() {
+            let id = *ids.get(*index as usize).ok_or(Error::Genesis("a staked allocation names an unknown validator".into()))?;
+            let amount = Amount(if k as u64 + 1 == n { allocation.amount.0 - each * (n - 1) } else { each });
+            let mut v = state.validators.get(&id).cloned().ok_or(Error::Genesis("unknown validator".into()))?;
+            v.stake = v.stake.checked_add(amount)?;
+            state.validators.insert(id, v);
+            let rec: &mut Stake = state.stakes.entry(allocation.address).or_default();
+            rec.amount = rec.amount.checked_add(amount)?;
+            let d = rec.delegations.entry(id).or_insert(Amount::ZERO);
+            *d = d.checked_add(amount)?;
+            if let Some(vest) = &allocation.vesting {
+                let entry = rec.vesting.entry(id).or_insert(crate::state::StakeVesting {
+                    amount: Amount::ZERO,
+                    first_unlock_ms: spec.timestamp_ms + vest.cliff_ms,
+                    tranches: vest.tranches,
+                    interval_ms: vest.interval_ms,
+                });
+                entry.amount = entry.amount.checked_add(amount)?;
+            }
+        }
+        let threshold = spec.escrow_threshold;
+        state.policies.entry(allocation.address).or_insert_with(|| KeyPolicy::fresh_for(threshold));
     }
     state.total_supply = supply;
     // The trees are built once, from the complete genesis state, before the header commits them.
@@ -249,8 +372,9 @@ pub fn build(spec: &GenesisSpec) -> Result<(Block, ChainState)> {
     if state.committee.is_empty() {
         return Err(Error::Genesis("genesis needs at least one validator with the minimum bond".into()));
     }
+    let born_protocol = genesis_protocol(spec);
     let header = BlockHeader {
-        version: PROTOCOL_VERSION,
+        version: if born_protocol == crate::LEGACY_PROTOCOL { PROTOCOL_VERSION } else { born_protocol },
         network: spec.network,
         height: 0,
         round: 0,

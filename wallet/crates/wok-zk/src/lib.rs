@@ -21,6 +21,27 @@ use wok_core::Hash32;
 mod image_id;
 pub use image_id::EPOCH_IMAGE_ID;
 
+/// The protocol 5 (release 1.3.0) guest image id. A protocol 6 node still accepts proofs of
+/// pre-fork epochs made by that guest when the chain's `proof_images` set is empty, so an
+/// upgrade does not orphan historical proofs. Hex `29376d75…66eaa5b2` (see docs/EPOCH-PROOF.md).
+pub const PROTOCOL5_EPOCH_IMAGE_ID: [u32; 8] = [
+    0x756d3729, 0x2a4cae63, 0x14ec2f8c, 0x4801ecac, 0x01f7df39, 0x3aaf34cb, 0xaaabe749, 0xb2a5ea66,
+];
+
+/// The protocol 4 (release 1.2) guest image id. Hex `a7806898…b231d687` (see docs/EPOCH-PROOF.md).
+pub const LEGACY_EPOCH_IMAGE_ID: [u32; 8] = [
+    0x986880a7, 0x9833825b, 0x4ca994b6, 0xa3d38fa6, 0xfb6fca5c, 0xba5c8e5d, 0xb3e0be72, 0x87d631b2,
+];
+
+/// The image ids accepted when the chain's `proof_images` set is empty: the current guest and
+/// the guests of the earlier protocols (protocol 5 = 1.3.0, protocol 4 = 1.2), deduplicated so a
+/// not-yet-rebuilt constant does not list one id three times.
+pub fn accepted_image_ids() -> Vec<[u32; 8]> {
+    let mut ids = vec![EPOCH_IMAGE_ID, PROTOCOL5_EPOCH_IMAGE_ID, LEGACY_EPOCH_IMAGE_ID];
+    ids.dedup();
+    ids
+}
+
 /// A succinct receipt is about 200–250 KiB; anything far larger is refused before decoding.
 pub const MAX_RECEIPT_BYTES: usize = 2 * 1024 * 1024;
 
@@ -114,7 +135,7 @@ pub fn verify_receipt_with(proof: &EpochProof, image: [u32; 8], allowed: &[[u32;
 /// whose program id is in the list, so a guest upgrade that lists both ids is a scheduled fork.
 pub fn consensus_verifier(claim: &EpochClaim, receipt: &[u8], allowed: &[[u32; 8]]) -> wok_core::Result<()> {
     let proof = EpochProof { claim: claim.clone(), receipt: receipt.to_vec() };
-    let images: Vec<[u32; 8]> = if allowed.is_empty() { vec![EPOCH_IMAGE_ID] } else { allowed.to_vec() };
+    let images: Vec<[u32; 8]> = if allowed.is_empty() { accepted_image_ids() } else { allowed.to_vec() };
     for image in images.iter().copied() {
         if verify_receipt_with(&proof, image, &images).is_ok() {
             return Ok(());
@@ -140,11 +161,25 @@ impl EpochProof {
 
 /// Everything a node checks before it stores or relays a proof: the receipt, and that the claim
 /// runs from `start` (genesis, or the checkpoint that closed the previous epoch) to `end` (the
-/// checkpoint that closed this one), on this chain.
-pub fn verify_epoch(proof: &EpochProof, network: u8, genesis_hash: Hash32, start: &BlockHeader, end: &BlockHeader) -> Result<(), ZkError> {
+/// checkpoint that closed this one), on this chain. `allowed` is the chain's accepted image-id
+/// set (`ChainState::proof_images`); empty means the compiled-in [`EPOCH_IMAGE_ID`].
+pub fn verify_epoch(
+    proof: &EpochProof,
+    network: u8,
+    genesis_hash: Hash32,
+    start: &BlockHeader,
+    end: &BlockHeader,
+    allowed: &[[u32; 8]],
+) -> Result<(), ZkError> {
     // The cheap link check first: a proof for the wrong headers is refused without the STARK.
     wok_core::epoch_proof::claim_links(&proof.claim, network, genesis_hash, start, end).map_err(|e| ZkError::Link(e.to_string()))?;
-    verify_receipt(proof)
+    let images: Vec<[u32; 8]> = if allowed.is_empty() { accepted_image_ids() } else { allowed.to_vec() };
+    for image in images.iter().copied() {
+        if verify_receipt_with(proof, image, &images).is_ok() {
+            return Ok(());
+        }
+    }
+    Err(ZkError::Verify("no accepted image id verifies this receipt".into()))
 }
 
 #[cfg(test)]

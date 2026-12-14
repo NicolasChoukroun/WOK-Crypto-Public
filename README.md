@@ -88,8 +88,7 @@ On Linux, the desktop shell also needs the GTK and WebKit headers
 ## Status
 
 WOK runs on a test network. **The code has had an AI-assisted review (Claude and DeepSeek), but no
-independent security audit and no legal review yet**, and both are needed before a mainnet. Amounts and memos are public in this version, and
-privacy is not claimed. See [Known limits](wallet/README.md#known-limits-of-110) for the full list.
+independent security audit and no legal review yet**, and both are needed before a mainnet. Amounts are public in this version, and a memo is public unless sealed to the payee's payment code; privacy is not claimed. See [Known limits](wallet/README.md#known-limits-of-130) for the full list.
 
 ## License
 
