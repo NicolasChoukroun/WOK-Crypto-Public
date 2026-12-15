@@ -1419,3 +1419,72 @@ fn the_address_index_matches_a_full_scan() {
         assert_eq!(ops(&back), ops(&plain), "rebuilt on load");
     }
 }
+
+/// Only a Delegate or a Policy carries an action. A stray action on a Transfer, Reclaim or Rotate
+/// is refused at validation, not accepted and then failed (or half-applied) when applied.
+#[test]
+fn a_transfer_a_reclaim_and_a_rotation_carry_no_action() {
+    let mut chain = Chain::new();
+    let to = addr(&user(70), AddressKind::Direct);
+    let tx = build_transfer(&chain.state, &faucet(), &faucet_addr(), &to, Amount::from_wok(50), false, None, chain.state.height, chain.now).unwrap();
+    let mut stray = tx.clone();
+    stray.action = Some(Action::SetCompound { on: false });
+    stray.sign_spend(&faucet()).unwrap();
+    let utxos = chain.state.utxos.len();
+    let supply = chain.state.supply_now();
+    assert!(chain.state.validate(&stray, chain.state.height + 1, chain.now).is_err(), "a transfer carries no action");
+    assert!(chain.state.check_mempool(&stray, chain.now).is_err(), "the mempool refuses it too");
+    assert!(chain.state.apply_validated(&stray, chain.state.height + 1, chain.now).is_err());
+    assert_eq!(chain.state.utxos.len(), utxos, "a refused transaction leaves the state untouched");
+    assert_eq!(chain.state.supply_now(), supply);
+    assert!(chain.state.stakes.get(&faucet_addr()).is_none(), "no counter was raised for a transfer");
+
+    // A reclaim and a rotation, with a stray action, are refused the same way.
+    let esc = addr(&user(71), AddressKind::Escrow);
+    chain.send(&faucet(), esc, Amount::from_wok(6_000), true).unwrap();
+    let op = chain.state.utxos.values().find(|u| u.output.address == esc).unwrap().outpoint;
+    let mut reclaim = wallet::build_reclaim(&chain.state, &faucet(), &faucet_addr(), &[op], chain.state.height, chain.now).unwrap();
+    reclaim.action = Some(Action::SetCompound { on: false });
+    reclaim.sign_recovery(&faucet()).unwrap();
+    assert!(chain.state.validate(&reclaim, chain.state.height + 1, chain.now).is_err(), "a reclaim carries no action");
+    let fresh = addr(&user(72), AddressKind::Direct);
+    let mut rot = wallet::build_rotate(&chain.state, &faucet(), &faucet_addr(), &fresh, chain.state.height, chain.now).unwrap().remove(0);
+    rot.action = Some(Action::SetCompound { on: false });
+    rot.sign_recovery(&faucet()).unwrap();
+    assert!(chain.state.validate(&rot, chain.state.height + 1, chain.now).is_err(), "a rotation carries no action");
+}
+
+/// "Restaking off" is a preference on a stake record, not a reason to keep an empty one for good.
+#[test]
+fn an_empty_stake_record_is_dropped_even_if_restaking_was_off() {
+    let mut chain = Chain::with_validators(4, |_| None);
+    let who = user(64);
+    let a = addr(&who, AddressKind::Direct);
+    chain.send(&faucet(), a, Amount::from_wok(500), false).unwrap();
+    let v = *chain.state.validators.keys().next().unwrap();
+    let tx = wallet::build_stake(&chain.state, &who, &a, v, Amount::from_wok(100), chain.state.height, chain.now).unwrap();
+    chain.commit(vec![tx]).unwrap();
+    let tx = wallet::build_set_compound(&chain.state, &who, &a, false, chain.state.height, chain.now).unwrap();
+    chain.commit(vec![tx]).unwrap();
+    assert!(!chain.state.stakes[&a].compound());
+    let tx = wallet::build_unstake(&chain.state, &who, &a, v, chain.state.height, chain.now).unwrap();
+    chain.commit(vec![tx]).unwrap();
+    assert!(chain.state.stakes.contains_key(&a), "the unbonding entry is still a record");
+    chain.now += UNBONDING_SECS * 1_000 + 1_000;
+    chain.commit(vec![]).unwrap();
+    assert!(!chain.state.stakes.contains_key(&a), "the record has nothing left in it, so it goes");
+    assert!(chain.state.balance(&a).0 >= Amount::from_wok(100), "the money came back liquid");
+    assert_eq!(chain.state.supply_now(), chain.state.total_supply);
+}
+
+/// `Untrust` names an address of this network, like `Trust` does.
+#[test]
+fn untrust_names_an_address_of_this_network_only() {
+    let chain = Chain::new();
+    let other = Address::from_hash(AddressKind::Direct, [7; 32], wok_core::NETWORK_TEST);
+    let tx = wallet::build_untrust(&chain.state, &faucet(), &faucet_addr(), &other, chain.state.height, chain.now).unwrap();
+    assert!(chain.state.validate(&tx, chain.state.height + 1, chain.now).is_err());
+    let here = addr(&user(80), AddressKind::Direct);
+    let tx = wallet::build_untrust(&chain.state, &faucet(), &faucet_addr(), &here, chain.state.height, chain.now).unwrap();
+    assert!(chain.state.validate(&tx, chain.state.height + 1, chain.now).is_ok());
+}

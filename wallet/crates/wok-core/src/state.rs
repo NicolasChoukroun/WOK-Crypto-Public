@@ -811,6 +811,14 @@ impl ChainState {
         if tx.kind == TxKind::Prove {
             return self.validate_proof(tx, now_ms);
         }
+        // Only a Delegate or a Policy carries an action. A Transfer, Reclaim or Rotate with a stray
+        // action would otherwise pass every check here and fail (or half-apply) in `apply`.
+        match tx.kind {
+            TxKind::Transfer | TxKind::Reclaim | TxKind::Rotate if tx.action.is_some() => {
+                return Err(Error::Invalid("this kind of transaction carries no action".into()));
+            }
+            _ => {}
+        }
         for bundle in &tx.keys {
             if !bundle.sane() {
                 return Err(Error::Invalid("public key has the wrong size".into()));
@@ -1170,6 +1178,9 @@ impl ChainState {
                         starts_cooloff = false;
                     }
                     Action::Untrust { address } => {
+                        if address.network != self.network {
+                            return Err(Error::UnknownNetwork(address.network));
+                        }
                         policy.trusted.remove(&address);
                         starts_cooloff = false;
                     }
@@ -1677,7 +1688,53 @@ impl ChainState {
         Ok(())
     }
 
+    /// Apply a plan that `validate` produced on this state. Every lookup is checked before the
+    /// first mutation, so the state is either left untouched or fully updated: a plan from
+    /// `validate` applies without an error, and anything else is refused up front.
     pub fn apply(&mut self, tx: &Tx, plan: &SpendPlan, height: u64, now_ms: u64) -> Result<()> {
+        for op in &plan.spends {
+            if !self.utxos.contains_key(op) {
+                return Err(Error::UtxoNotFound(0));
+            }
+        }
+        for u in &plan.created {
+            if self.utxos.contains_key(&u.outpoint) {
+                return Err(Error::Invalid("output id collision".into()));
+            }
+        }
+        if let Some(validator) = &plan.fee_from_stake {
+            let held = self.stakes.get(&plan.sender).and_then(|s| s.delegations.get(validator)).copied().unwrap_or(Amount::ZERO);
+            if held <= plan.fee {
+                return Err(Error::Invalid("the delegation cannot cover the fee".into()));
+            }
+        }
+        if matches!(tx.action, Some(Action::FromStake { .. })) && plan.stake_op.is_some() && !self.stakes.contains_key(&plan.sender) {
+            return Err(Error::Invalid("nothing staked".into()));
+        }
+        match &plan.stake_op {
+            Some(StakeOp::Register { validator }) => {
+                if self.validators.contains_key(&validator.id) {
+                    return Err(Error::Invalid("this validator key is already registered".into()));
+                }
+            }
+            Some(StakeOp::Stake { validator, .. }) => {
+                if !self.validators.contains_key(validator) {
+                    return Err(Error::Invalid("unknown validator".into()));
+                }
+            }
+            Some(StakeOp::Unstake { validator, amount }) => {
+                let held = self.stakes.get(&plan.sender).and_then(|s| s.delegations.get(validator)).copied().unwrap_or(Amount::ZERO);
+                if *amount > held {
+                    return Err(Error::Invalid("unstake amount out of range".into()));
+                }
+            }
+            Some(StakeOp::ProofReward { epoch, .. }) => {
+                if !self.prover_bounties.contains_key(epoch) {
+                    return Err(Error::Invalid("bounty already paid".into()));
+                }
+            }
+            _ => {}
+        }
         for op in &plan.spends {
             if self.drop_utxo(op).is_none() {
                 return Err(Error::UtxoNotFound(0));
@@ -1701,7 +1758,10 @@ impl ChainState {
         if let Some(validator) = &plan.fee_from_stake {
             self.charge_stake_fee(plan.sender, validator, plan.fee)?;
         }
-        if matches!(tx.action, Some(Action::FromStake { .. })) {
+        // A stake-paid action raises its address's counter, so a copy is refused. Only a plan that
+        // really is one (validation gives it a stake operation) may raise it: a transfer with a
+        // stray action must change nothing.
+        if matches!(tx.action, Some(Action::FromStake { .. })) && plan.stake_op.is_some() {
             let mut rec = self.stakes.get(&plan.sender).cloned().ok_or(Error::Invalid("nothing staked".into()))?;
             rec.nonce += 1;
             self.put_stake(plan.sender, rec);
@@ -2164,7 +2224,11 @@ impl ChainState {
                     true
                 }
             });
-            if rec.amount == Amount::ZERO && rec.unbonding.is_empty() && rec.locked_until.is_empty() && rec.vesting.is_empty() && !rec.liquid && rec.nonce == 0 {
+            // A record with nothing left in it goes: a "restaking off" preference does not keep it
+            // alive for good (a later stake starts again from the default, restaking on). Only a
+            // counter that has counted (`nonce > 0`) keeps the record, because a reset counter
+            // would let an old stake-paid action be replayed.
+            if rec.amount == Amount::ZERO && rec.unbonding.is_empty() && rec.locked_until.is_empty() && rec.vesting.is_empty() && rec.nonce == 0 {
                 empty.push(address);
             } else {
                 touched.push((address, rec));

@@ -92,7 +92,9 @@ pub fn leaf(tag: &[u8], data: &[u8]) -> Hash32 {
     {
         use std::collections::HashMap;
         use std::sync::Mutex;
-        const MEMO_MAX: usize = 1 << 20;
+        // 262 144 leaves is a few MB: enough to make a block's repeated leaves free, without
+        // letting the cache grow into a standing hundred-megabyte cost beside the state itself.
+        const MEMO_MAX: usize = 1 << 18;
         static MEMO: OnceLock<Mutex<HashMap<[u8; 32], Hash32>>> = OnceLock::new();
         let key = Hash32::tagged(b"wok/state-hash-memo", &[tag, data]).0;
         let memo = MEMO.get_or_init(|| Mutex::new(HashMap::new()));
