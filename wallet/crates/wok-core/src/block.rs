@@ -399,7 +399,7 @@ pub fn execute_owned(
     // caught voting twice ends the epoch at once, so it keeps its vote for no further block; the
     // boundary header hands over to the next committee like any other.
     let mut next_committee = Vec::new();
-    if expelled || height.is_multiple_of(consensus::EPOCH_BLOCKS) || timestamp_ms.saturating_sub(prev_epoch_start_ms) >= consensus::EPOCH_MAX_MS {
+    if expelled || height.saturating_sub(next.epoch_start_height) >= consensus::EPOCH_BLOCKS || timestamp_ms.saturating_sub(prev_epoch_start_ms) >= consensus::EPOCH_MAX_MS {
         let elapsed = timestamp_ms.saturating_sub(prev_epoch_start_ms).max(60_000);
         let rate = next.epoch_tx_count.saturating_mul(60_000) / elapsed;
         let epoch = prev_epoch + 1;
@@ -419,6 +419,7 @@ pub fn execute_owned(
         next.epoch = epoch;
         next.epoch_seed = seed;
         next.epoch_start_ms = timestamp_ms;
+        next.epoch_start_height = height;
         next.epoch_tx_count = 0;
         next.last_epoch_tx_per_min = rate;
         next.epoch_first_block = Hash32::ZERO;

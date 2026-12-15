@@ -65,46 +65,47 @@ impl TrustEntry {
 ///    trusted set is capped at 32). Only a trusted destination has a per-destination cap, so only
 ///    those are recorded.
 ///
-/// Buckets are dropped once they are 24 h old, so a spend younger than 24 h is always counted.
+/// Keep the partially overlapping hour too. Expiry is conservative by less than one hour.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpendWindow {
-    pub global: BTreeMap<u64, u64>,
-    pub by_dest: BTreeMap<(u64, Address), u64>,
+    /// Each value is (sum, timestamp of last payment in this bucket).
+    pub global: BTreeMap<u64, (u64, u64)>,
+    pub by_dest: BTreeMap<(u64, Address), (u64, u64)>,
 }
 
 /// Bucket width: one hour. Not to be confused with `DAY_MS`.
 pub const HOUR_MS: u64 = 3_600_000;
 
 impl SpendWindow {
-    /// Drop whole hours once they are 24 h old. A spend younger than 24 h always sits in a bucket
-    /// whose age is at most 23, so it is never forgotten early; anything older is dropped.
+    /// Only expire a bucket when its last payment is at least 24 hours old.
     pub fn prune(&mut self, now_ms: u64) {
-        let hour = now_ms / HOUR_MS;
-        self.global.retain(|h, _| hour.saturating_sub(*h) < 24);
-        self.by_dest.retain(|(h, _), _| hour.saturating_sub(*h) < 24);
+        self.global.retain(|_, (_, last)| now_ms.saturating_sub(*last) < DAY_MS);
+        self.by_dest.retain(|_, (_, last)| now_ms.saturating_sub(*last) < DAY_MS);
     }
 
     pub fn add_global(&mut self, now_ms: u64, amount: Amount) {
-        let e = self.global.entry(now_ms / HOUR_MS).or_insert(0);
-        *e = e.saturating_add(amount.0);
+        let e = self.global.entry(now_ms / HOUR_MS).or_default();
+        e.0 = e.0.saturating_add(amount.0);
+        e.1 = e.1.max(now_ms);
     }
 
     pub fn add_dest(&mut self, now_ms: u64, dest: Address, amount: Amount) {
-        let e = self.by_dest.entry((now_ms / HOUR_MS, dest)).or_insert(0);
-        *e = e.saturating_add(amount.0);
+        let e = self.by_dest.entry((now_ms / HOUR_MS, dest)).or_default();
+        e.0 = e.0.saturating_add(amount.0);
+        e.1 = e.1.max(now_ms);
     }
 
     pub fn spent_global(&self) -> u64 {
-        self.global.values().copied().sum()
+        self.global.values().map(|v| v.0).sum()
     }
 
     pub fn spent_to(&self, dest: &Address) -> u64 {
-        self.by_dest.iter().filter(|((_, d), _)| d == dest).map(|(_, v)| *v).sum()
+        self.by_dest.iter().filter(|((_, d), _)| d == dest).map(|(_, v)| v.0).sum()
     }
 
     /// Forget per-destination history for payees that are no longer trusted: only a trusted payee
     /// has a cap, so an entry for anyone else is dead weight. With the trusted set capped at 32,
-    /// `by_dest` can never exceed 24 × 32 entries.
+    /// `by_dest` can never exceed 25 × 32 entries.
     pub fn retain_trusted(&mut self, keep: impl Fn(&Address) -> bool) {
         self.by_dest.retain(|(_, d), _| keep(d));
     }
@@ -327,6 +328,9 @@ pub struct TxRecord {
     pub amount: Amount,
     pub fee: Amount,
     pub time_ms: u64,
+    /// Separate fee attribution from the displayed direction (especially unbonding).
+    pub fee_payer: Option<Address>,
+    pub fee_source: FeeSource,
     pub status: TxStatus,
     pub from: Option<Address>,
     pub to: Option<Address>,
@@ -526,6 +530,7 @@ pub struct ChainState {
     // ---- epochs and committee
     pub epoch: u64,
     pub epoch_start_ms: u64,
+    pub epoch_start_height: u64,
     pub epoch_tx_count: u64,
     pub last_epoch_tx_per_min: u64,
     /// Fixed one epoch in advance: leaders and the next committee derive from it.
@@ -631,6 +636,7 @@ impl ChainState {
             reserve_block_count: 0,
             epoch: 0,
             epoch_start_ms: 0,
+            epoch_start_height: 0,
             epoch_tx_count: 0,
             last_epoch_tx_per_min: 0,
             epoch_seed: Hash32::ZERO,
@@ -684,12 +690,17 @@ impl ChainState {
     }
 
     pub fn balance(&self, address: &Address) -> (Amount, Amount) {
+        self.balance_at(address, self.head_time_ms)
+    }
+
+    pub fn balance_at(&self, address: &Address, at: u64) -> (Amount, Amount) {
         let mut spendable = 0u64;
         let mut locked = 0u64;
         for u in self.utxos_of(address) {
-            match u.output.release {
-                Release::Immediate => spendable += u.output.amount.0,
-                Release::Escrowed { .. } | Release::Locked { .. } => locked += u.output.amount.0,
+            if u.output.release.spendable_at(at) {
+                spendable += u.output.amount.0;
+            } else {
+                locked += u.output.amount.0;
             }
         }
         (Amount(spendable), Amount(locked))
@@ -1253,7 +1264,7 @@ impl ChainState {
                 }
                 let spent: BTreeSet<OutPoint> = spends.iter().copied().collect();
                 if self.utxos_of(&sender).iter().any(|u| {
-                    !spent.contains(&u.outpoint) && u.output.release == Release::Immediate
+                    !spent.contains(&u.outpoint) && u.output.release.spendable_at(now_ms)
                 }) {
                     return Err(Error::ReserveRefused("this sender still holds liquid coins".into()));
                 }
@@ -1288,6 +1299,10 @@ impl ChainState {
         }
         for (i, out) in tx.outputs.iter().enumerate() {
             let mut out = out.clone();
+            // The signed body and expiring local record carry notes. They have no
+            // spending semantics and must never enter live state or snapshots.
+            out.memo = None;
+            out.memo_kem = None;
             if out.release.is_escrowed() {
                 // The chain, not the sender, sets the escrow window.
                 out.release = Release::Escrowed { unlock_time_ms: now_ms + ESCROW_SECS * 1_000 };
@@ -1665,7 +1680,7 @@ impl ChainState {
 
     /// The reserve's three caps: per transaction, per block, per day (1 % of the balance at the
     /// first draw of the day, so it lasts at least 100 days of abuse).
-    fn check_reserve(&self, fee: Amount, height: u64, now_ms: u64) -> Result<()> {
+    pub fn check_reserve(&self, fee: Amount, height: u64, now_ms: u64) -> Result<()> {
         if fee > consensus::RESERVE_MAX_FEE_PER_TX {
             return Err(Error::ReserveRefused("fee above the per-transaction reserve cap".into()));
         }
@@ -1794,6 +1809,8 @@ impl ChainState {
                     kind: TxKind::Prove,
                     amount: bounty.amount,
                     fee: Amount::ZERO,
+                    fee_payer: None,
+                    fee_source: FeeSource::Liquid,
                     time_ms: now_ms,
                     status: TxStatus::Confirmed,
                     from: None,
@@ -1853,6 +1870,8 @@ impl ChainState {
                 kind: tx.kind,
                 amount,
                 fee: plan.fee,
+                fee_payer: (plan.fee_from_reserve == Amount::ZERO).then_some(plan.sender),
+                fee_source: tx.fee_source,
                 time_ms: now_ms,
                 status: TxStatus::Confirmed,
                 from: Some(unstake_from.unwrap_or(plan.sender)),
@@ -2148,6 +2167,8 @@ impl ChainState {
                 kind: if restake { TxKind::Delegate } else { TxKind::Transfer },
                 amount,
                 fee: Amount::ZERO,
+                fee_payer: None,
+                fee_source: FeeSource::Liquid,
                 time_ms: now_ms,
                 status: TxStatus::Confirmed,
                 from: None,
@@ -2483,6 +2504,7 @@ impl ChainState {
         ), (
             self.epoch,
             self.epoch_start_ms,
+            self.epoch_start_height,
             self.epoch_tx_count,
             self.last_epoch_tx_per_min,
             self.epoch_seed,

@@ -167,7 +167,8 @@ impl GenesisSpec {
     /// carries (`ChainState::genesis_hash`). It is the hash of this file, so it is known before the
     /// genesis block is built and the state root can commit to it.
     pub fn hash(&self) -> Hash32 {
-        Hash32::tagged(b"wok/genesis/v1", &[&bincode::serialize(self).expect("spec")])
+        // Prelaunch state layout revision. Never reuse the previous test chain's files or peers.
+        Hash32::tagged(b"wok/genesis/v1-r2", &[&bincode::serialize(self).expect("spec")])
     }
 
     /// The development network: one validator, and a faucet whose seed is published in

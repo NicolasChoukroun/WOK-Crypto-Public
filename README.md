@@ -93,9 +93,9 @@ On Linux, the desktop shell also needs the GTK and WebKit headers
 
 **The main network has not launched.** Until it does, a release opens a waiting room: you can create a
 wallet and see its addresses, and there is no chain and no balance. Developers can run a test network
-([node deployment](wallet/docs/NODE-DEPLOYMENT.md)). At launch the founder allocation, staked from
-genesis, holds most of the votes, and a registrar admits validators until 21 are eligible; both are
-published by every node. **The code has had an AI-assisted review (Claude and DeepSeek), but no
+([node deployment](wallet/docs/NODE-DEPLOYMENT.md)). At launch, the 350 million WOK founder
+allocation is delegated across all genesis validators. Their operators cast the votes. A registrar
+admits validators until registration opens. **The code has had an AI-assisted review (Claude and DeepSeek), but no
 independent security audit and no legal review yet**, and both are needed before a mainnet. Amounts are public in this version, and a memo is public unless sealed to the payee's payment code; privacy is not claimed. See [Known limits](wallet/README.md#known-limits) for the full list.
 
 ## License

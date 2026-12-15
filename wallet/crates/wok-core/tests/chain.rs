@@ -317,9 +317,35 @@ fn daily_caps_are_a_rolling_window_not_a_calendar_day() {
     chain.send(&faucet(), to, Amount::from_wok(5_000), true).unwrap();
 }
 
-/// Dust payments cannot inflate consensus state: the window is an aggregate, so ten thousand
-/// payments across many destinations leave at most 24 global buckets and 24 × 32 destination
-/// buckets (the trusted set is capped at 32).
+#[test]
+fn cap_retains_the_overlapping_hour_for_both_totals() {
+    use wok_core::state::{SpendWindow, HOUR_MS};
+    let mut window = SpendWindow::default();
+    let dest = faucet_addr();
+    window.add_global(HOUR_MS - 1, Amount(7));
+    window.add_dest(HOUR_MS - 1, dest, Amount(7));
+    window.prune(DAY);
+    assert_eq!((window.spent_global(), window.spent_to(&dest)), (7, 7));
+    window.prune(DAY + HOUR_MS);
+    assert_eq!((window.spent_global(), window.spent_to(&dest)), (0, 0));
+}
+
+#[test]
+fn short_epoch_resets_the_block_counter() {
+    let mut state = Chain::new().state;
+    state.height = 949;
+    let at = state.epoch_start_ms + DAY;
+    let (mut state, _) = wok_core::block::execute_owned(state, &[], &[], at, true).unwrap();
+    assert_eq!(state.epoch_start_height, 950);
+    state.height = 999;
+    let (mut state, _) = wok_core::block::execute_owned(state, &[], &[], at + 1, true).unwrap();
+    assert_eq!(state.epoch_start_height, 950);
+    state.height = 1949;
+    let (state, _) = wok_core::block::execute_owned(state, &[], &[], at + 2, true).unwrap();
+    assert_eq!(state.epoch_start_height, 1950);
+}
+
+/// Dust payments cannot inflate consensus state beyond the hourly and trusted-set bounds.
 #[test]
 fn the_spend_window_cannot_be_inflated_by_dust() {
     use wok_core::state::KeyPolicy;
@@ -327,13 +353,13 @@ fn the_spend_window_cannot_be_inflated_by_dust() {
     for i in 0..10_000u32 {
         // Spread the dust over the 24 hours before the roll; hour buckets keep at most one entry
         // each for the global sum and one per trusted destination.
-        let when = (i as u64 % 24) * wok_core::state::HOUR_MS;
+        let when = (i as u64 % 25) * wok_core::state::HOUR_MS;
         p.spent.add_global(when, Amount(1));
         p.spent.add_dest(when, Address::from_hash(AddressKind::Direct, [i as u8; 32], NETWORK_DEV), Amount(1));
     }
-    p.roll(23 * wok_core::state::HOUR_MS);
-    assert!(p.spent.global.len() <= 24, "global buckets: {}", p.spent.global.len());
-    assert!(p.spent.by_dest.len() <= 24 * 32, "destination buckets: {}", p.spent.by_dest.len());
+    p.roll(24 * wok_core::state::HOUR_MS);
+    assert!(p.spent.global.len() <= 25, "global buckets: {}", p.spent.global.len());
+    assert!(p.spent.by_dest.len() <= 25 * 32, "destination buckets: {}", p.spent.by_dest.len());
 }
 
 #[test]
@@ -585,6 +611,9 @@ fn vesting_tranches_are_locked_by_consensus() {
     let (_, state) = genesis::build(&spec).unwrap();
     let mut chain = Chain { state, now: spec.timestamp_ms + 60_000, ids: vec![IdentityKey::from_seed([0x07; 32])] };
     assert_eq!(chain.state.balance(&fa).1, Amount(1_000 * UNIT));
+    let unlock = spec.timestamp_ms + 365 * DAY;
+    assert_eq!(chain.state.balance_at(&fa, unlock - 1).0, Amount::ZERO);
+    assert_eq!(chain.state.balance_at(&fa, unlock).0, Amount(250 * UNIT));
     let to = addr(&user(51), AddressKind::Direct);
     assert!(chain.send(&founder, to, Amount::from_wok(10), false).is_err());
     chain.now = spec.timestamp_ms + 365 * DAY + 1;
@@ -880,8 +909,11 @@ fn an_encrypted_memo_is_carried_and_cannot_be_read_by_the_chain() {
     let out = tx.outputs.iter().find(|o| o.address == payee).unwrap();
     assert!(out.memo_kem.as_ref().unwrap().len() == wok_core::memo::MEMO_KEM_BYTES);
     assert!(!out.memo.as_ref().unwrap().windows(6).any(|w| w == b"invoice"), "the note is not on chain");
+    let id = tx.txid();
     chain.commit(vec![tx]).unwrap();
-    let stored = chain.state.utxos_of(&payee).into_iter().next().unwrap().output.clone();
+    let live = &chain.state.utxos_of(&payee)[0].output;
+    assert!(live.memo.is_none() && live.memo_kem.is_none());
+    let stored = &chain.state.records[&id];
     let seed = wok_core::memo::memo_seed(&spend_seed, 0);
     assert_eq!(
         wok_core::memo::decrypt(&seed, stored.memo_kem.as_ref().unwrap(), stored.memo.as_ref().unwrap()).unwrap(),

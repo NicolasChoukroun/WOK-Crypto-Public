@@ -34,7 +34,7 @@ pub fn quote(
     consensus::FeeQuote {
         fee,
         escrow_premium: if escrow { premium } else { Amount::ZERO },
-        total: Amount(amount.0 + fee.0),
+        total: Amount(amount.0.saturating_add(fee.0)),
         threshold: state.escrow_threshold,
         escrowed: escrow,
         destination_trusted,
@@ -171,7 +171,7 @@ pub fn build_transfer(
     height: u64,
     now_ms: u64,
 ) -> Result<Tx> {
-    build_transfer_inner(state, keys, from, to, amount, escrow, memo, None, height, now_ms)
+    build_transfer_inner(state, keys, from, to, amount, escrow, memo, None, height, now_ms, None)
 }
 
 /// A transfer whose memo is sealed to the payee's payment code: `crate::memo::encrypt` produces
@@ -193,7 +193,25 @@ pub fn build_transfer_with_code(
         return Err(Error::Invalid("the payment code is for a different address".into()));
     }
     let (kem, sealed) = crate::memo::encrypt(code, text)?;
-    build_transfer_inner(state, keys, from, to, amount, escrow, Some(sealed), Some(kem), height, now_ms)
+    build_transfer_inner(state, keys, from, to, amount, escrow, Some(sealed), Some(kem), height, now_ms, None)
+}
+
+/// Use only the inputs reserved by a wallet quote. The chain still validates the full transaction.
+#[allow(clippy::too_many_arguments)]
+pub fn build_planned_transfer(
+    state: &ChainState, keys: &WalletKeys, from: &Address, to: &Address, amount: Amount,
+    escrow: bool, memo: Option<Vec<u8>>, code: Option<&crate::memo::PaymentCode>,
+    inputs: &[OutPoint], reserve: bool, now_ms: u64,
+) -> Result<Tx> {
+    let (memo, kem) = match (code, memo) {
+        (Some(c), Some(text)) if c.address == *to => {
+            let (kem, sealed) = crate::memo::encrypt(c, &text)?;
+            (Some(sealed), Some(kem))
+        }
+        (Some(_), Some(_)) => return Err(Error::Invalid("payment code address mismatch".into())),
+        (_, plain) => (plain, None),
+    };
+    build_transfer_inner(state, keys, from, to, amount, escrow, memo, kem, state.height, now_ms, Some((inputs, reserve)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -208,6 +226,7 @@ fn build_transfer_inner(
     memo_kem: Option<Vec<u8>>,
     height: u64,
     now_ms: u64,
+    plan: Option<(&[OutPoint], bool)>,
 ) -> Result<Tx> {
     if amount == Amount::ZERO {
         return Err(Error::Invalid("amount must be positive".into()));
@@ -238,7 +257,31 @@ fn build_transfer_inner(
     out.memo_kem = memo_kem;
     tx.outputs.push(out);
     let signers = Signers::ordinary(state, from, now_ms);
-    settle_fee(state, &mut tx, keys, from, amount, amount, escrow, signers, now_ms)?;
+    if let Some((ops, reserve)) = plan {
+        tx.set_sender(keys)?;
+        for op in ops {
+            let u = state.utxos.get(op).ok_or(Error::InsufficientInputs)?;
+            if u.output.address != *from || !u.output.release.spendable_at(now_ms) {
+                return Err(Error::InsufficientInputs);
+            }
+            tx.inputs.push(Input::new(op.txid, op.index));
+        }
+        tx.fee = fee_at_size(&tx, amount, escrow, signers);
+        if reserve {
+            state.check_reserve(tx.fee, height + 1, now_ms)?;
+            if input_sum(state, &tx) != amount.0 {
+                return Err(Error::InsufficientInputs);
+            }
+            tx.fee_source = FeeSource::Reserve;
+            sign_ordinary(state, &mut tx, keys, from, now_ms)?;
+            return Ok(tx);
+        }
+        if input_sum(state, &tx) < amount.checked_add(tx.fee)?.0 {
+            return Err(Error::InsufficientInputs);
+        }
+    } else {
+        settle_fee(state, &mut tx, keys, from, amount, amount, escrow, signers, now_ms)?;
+    }
     // Write the change explicitly. The chain would derive the same amount, but a transaction that
     // names its change is one a wallet can re-sign with a higher fee later (`bump_fee`); with the
     // change implicit there is nothing to take the difference from.
