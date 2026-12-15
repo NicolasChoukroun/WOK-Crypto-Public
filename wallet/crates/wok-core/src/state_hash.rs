@@ -40,6 +40,23 @@ const RATE: usize = 8;
 const BYTES_PER_ELEM: usize = 3;
 const BLOCK_BYTES: usize = RATE * BYTES_PER_ELEM;
 
+/// `BYTE[i][b]` is the field element of byte `b` at position `i`: `b · 256^i`. Making an element
+/// from an integer takes a 64-bit remainder, which is slow in the zkVM (12 % of an epoch's cycles
+/// before this table); two field additions give the same element.
+static BYTE: [[BabyBear; 256]; BYTES_PER_ELEM] = {
+    let mut t = [[BabyBear::new(0); 256]; BYTES_PER_ELEM];
+    let mut i = 0;
+    while i < BYTES_PER_ELEM {
+        let mut b = 0;
+        while b < 256 {
+            t[i][b] = BabyBear::new((b as u32) << (8 * i));
+            b += 1;
+        }
+        i += 1;
+    }
+    t
+};
+
 fn perm() -> &'static Poseidon2BabyBear<WIDTH> {
     static P: OnceLock<Poseidon2BabyBear<WIDTH>> = OnceLock::new();
     P.get_or_init(default_babybear_poseidon2_16)
@@ -111,8 +128,7 @@ fn leaf_uncached(tag: &[u8], data: &[u8]) -> Hash32 {
     for block in bytes.chunks(BLOCK_BYTES) {
         for i in 0..RATE {
             let c = &block[i * BYTES_PER_ELEM..(i + 1) * BYTES_PER_ELEM];
-            let v = c[0] as u32 | (c[1] as u32) << 8 | (c[2] as u32) << 16;
-            state[i] += BabyBear::new(v);
+            state[i] += BYTE[0][c[0] as usize] + BYTE[1][c[1] as usize] + BYTE[2][c[2] as usize];
         }
         p.permute_mut(&mut state);
     }
@@ -181,6 +197,14 @@ mod tests {
         assert_ne!(merkle_root(&[a, b]), merkle_root(&[a, c]));
         assert_ne!(merkle_root(&[a, b, c]), merkle_root(&[a, b]));
         assert_ne!(node(&a, &b), leaf(b"t", &[a.0, b.0].concat()));
+    }
+
+    #[test]
+    fn the_byte_table_gives_the_element_of_the_integer() {
+        for v in (0..1u32 << 24).step_by(251).chain([255, 256, 0xFFFF, 0x10000, 0xFF_FFFF]) {
+            let sum = BYTE[0][(v & 255) as usize] + BYTE[1][(v >> 8 & 255) as usize] + BYTE[2][(v >> 16) as usize];
+            assert_eq!(sum, BabyBear::new(v));
+        }
     }
 
     /// Pins the parameters: if a dependency upgrade changed the round constants, every state root

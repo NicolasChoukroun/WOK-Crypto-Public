@@ -87,8 +87,6 @@ pub fn record(epochs: usize, blocks_per_epoch: usize, per_block: usize) -> Recor
             // Every transfer in a block spends a different coin: the faucet pays the previous
             // payees forward so the block holds several independent signatures.
             let mut scratch = st.clone();
-            // The block these go into is a protocol 5 block (the first one is the fork).
-            scratch.enter_protocol(wok_core::PROTOCOL, now);
             for _ in 0..per_block {
                 let to = addr(&user(payee));
                 payee = payee % 90 + 1;
@@ -117,14 +115,12 @@ fn commit(st: &mut ChainState, ids: &[IdentityKey], txs: Vec<Tx>, now: u64) -> w
     let header = header_for(st, &txs, &[], l, 0, now)?;
     let mut block = Block { header, txs, evidence: vec![], qc: None };
     let digest = block.hash();
-    let q = consensus::quorum(st.committee.len());
     let signers: Vec<Attestation> = st
         .committee
         .iter()
-        .take(q)
         .map(|m| {
             let k = ids.iter().find(|k| k.id() == m.id).unwrap();
-            let v = Vote::sign(VoteKind::Precommit, block.header.height, 0, digest, k).unwrap();
+            let v = Vote::sign(&st.genesis_hash, VoteKind::Precommit, block.header.height, 0, digest, k).unwrap();
             Attestation { validator: m.id, signature: v.signature }
         })
         .collect();
@@ -216,11 +212,12 @@ fn the_prover_of_the_day_has_a_head_start_then_anyone_may_claim() {
     set_proof_verifier(fake_verifier);
     let mut rec = record(1, 3, 1);
     let ids = validators();
-    // Someone else volunteers as prover; with one volunteer it is always drawn.
-    rec.state.provers.insert(addr(&user(151)));
+    // Two volunteers; the one with no stake is never drawn, so the other always is.
+    let staked = addr(&user(201));
+    rec.state.provers.extend([addr(&user(151)), staked]);
     commit(&mut rec.state, &ids, vec![], rec.now).unwrap();
     let bounty = rec.state.prover_bounties.get(&0).cloned().unwrap();
-    assert_eq!(bounty.designated, Some(addr(&user(151))));
+    assert_eq!(bounty.designated, Some(staked));
     let claim = run_epoch(rec.witness(0)).unwrap();
     assert_eq!(claim.reward_to, prover());
     // Inside the head start an outsider's claim is refused.
@@ -229,7 +226,7 @@ fn the_prover_of_the_day_has_a_head_start_then_anyone_may_claim() {
     // After it, accepted, and the prover of the day that missed its turn leaves the draw.
     rec.now = bounty.opened_ms + consensus::PROVER_HEAD_START_MS + 1;
     commit(&mut rec.state, &ids, vec![claim_tx(claim, b"ok")], rec.now).unwrap();
-    assert!(rec.state.provers.is_empty());
+    assert!(!rec.state.provers.contains(&staked));
 }
 
 #[test]
@@ -265,9 +262,9 @@ fn an_honest_epoch_proves_and_links_to_its_checkpoints() {
         assert_eq!(claim.transactions, 6);
         assert_eq!(claim.end_roots, header_roots(&end));
         assert_eq!(claim.end_roots, state_roots(&rec.openings[e + 1].1));
-        claim_links(&claim, NETWORK_DEV, rec.genesis.hash(), &start, &end).unwrap();
+        claim_links(&claim, NETWORK_DEV, rec.state.genesis_hash, &start, &end).unwrap();
         // The proof of epoch e does not link to any other pair of headers.
-        assert!(claim_links(&claim, NETWORK_DEV, rec.genesis.hash(), &end, &end).is_err());
+        assert!(claim_links(&claim, NETWORK_DEV, rec.state.genesis_hash, &end, &end).is_err());
     }
 }
 
@@ -291,6 +288,20 @@ fn a_forged_opening_state_is_refused() {
     // Uncommitted fields are bound to the opening header too.
     let mut w = rec.witness(0);
     w.start_state.head_time_ms += 1;
+    assert!(run_epoch(w).is_err());
+}
+
+/// The witness carries the maps and the trees over them. Correct trees over altered maps must not
+/// prove anything.
+#[test]
+fn maps_that_do_not_match_the_trees_are_refused() {
+    let rec = record(1, 2, 1);
+    let mut w = rec.witness(0);
+    let stranger = addr(&user(77));
+    for u in w.start_state.utxos.values_mut() {
+        u.output.address = stranger;
+    }
+    assert_eq!(w.start_state.utxo_root(), rec.openings[0].1.utxo_root(), "the carried tree still says otherwise");
     assert!(run_epoch(w).is_err());
 }
 

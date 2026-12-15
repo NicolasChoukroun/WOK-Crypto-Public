@@ -118,6 +118,10 @@ pub fn run_epoch(w: EpochWitness) -> Result<EpochClaim> {
     let start_digest = start_header.digest();
     // The opening state must be the one the opening header commits to.
     start_state.records.clear();
+    // The trees come from the prover too. Rebuild them from the maps: a witness whose trees carry
+    // the right roots over maps that say something else would otherwise prove a transition from a
+    // state that never existed.
+    start_state.rebuild_trees();
     let start_roots = state_roots(&start_state);
     if start_roots != header_roots(&start_header) {
         return Err(Error::Invalid("opening state does not match the opening header's roots".into()));
@@ -130,9 +134,6 @@ pub fn run_epoch(w: EpochWitness) -> Result<EpochClaim> {
         return Err(Error::Invalid("opening state is not the state after the opening header".into()));
     }
     let is_genesis = start_header.height == 0 && start_header.prev_hash == Hash32::ZERO;
-    if is_genesis && start_state.genesis_hash != start_digest {
-        return Err(Error::Genesis("genesis hash is not the genesis header".into()));
-    }
     if !is_genesis && !start_header.is_epoch_boundary() {
         return Err(Error::Invalid("opening header does not close an epoch".into()));
     }
@@ -149,6 +150,9 @@ pub fn run_epoch(w: EpochWitness) -> Result<EpochClaim> {
     let mut transactions = 0u64;
     let n = blocks.len();
     let mut state = start_state;
+    // Only the roots at the two ends are proved: the trees are updated once, before the last
+    // block's roots are compared (`check_roots` below).
+    state.defer_trees();
     for (i, block) in blocks.iter().enumerate() {
         let is_last = i + 1 == n;
         if block.header.is_epoch_boundary() != is_last {

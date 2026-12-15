@@ -3,7 +3,8 @@
 //! a header field that disagrees with what `execute` derives makes the block invalid.
 //!
 //! Consensus is a two-phase BFT protocol (prevote, precommit) with a lock, in the Tendermint
-//! family. A block is final when `floor(2n/3)+1` committee members have *precommitted* it; the
+//! family. A block is final when members holding more than two thirds of the committee's stake have
+//! *precommitted* it; the
 //! quorum certificate carries those precommit signatures. The vote logic lives in `wok-net`;
 //! this module holds the pieces every node must agree on byte for byte.
 
@@ -17,7 +18,7 @@ use crate::hash::{merkle_root, Hash32};
 use crate::keys::verify_with;
 use crate::state::{ChainState, CommitteeMember};
 use crate::tx::Tx;
-use crate::{protocol_of, CTX_ATTEST, PROTOCOL};
+use crate::{CTX_ATTEST, PROTOCOL};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlockHeader {
@@ -29,7 +30,8 @@ pub struct BlockHeader {
     pub epoch: u64,
     pub prev_hash: Hash32,
     pub committee_size: u16,
-    pub quorum: u16,
+    /// Total voting power of the committee in office: a certificate needs more than two thirds.
+    pub committee_power: u64,
     pub utxo_root: Hash32,
     pub key_state_root: Hash32,
     pub validator_root: Hash32,
@@ -53,7 +55,7 @@ pub struct BlockHeader {
 
 impl BlockHeader {
     pub fn digest(&self) -> Hash32 {
-        Hash32::tagged(b"wok/header/v2", &[&bincode::serialize(self).expect("header is serialisable")])
+        Hash32::tagged(b"wok/header/v1", &[&bincode::serialize(self).expect("header is serialisable")])
     }
 
     pub fn is_epoch_boundary(&self) -> bool {
@@ -78,23 +80,25 @@ pub struct Vote {
     pub signature: Vec<u8>,
 }
 
-/// The exact bytes a vote signs.
-pub fn vote_message(kind: VoteKind, height: u64, round: u32, block: &Hash32) -> Vec<u8> {
+/// The exact bytes a vote signs. `chain` is the chain's identity (`GenesisSpec::hash`): a server
+/// that validates on a test network and on the main one with the same key must not produce votes
+/// that look like an equivocation on either.
+pub fn vote_message(chain: &Hash32, kind: VoteKind, height: u64, round: u32, block: &Hash32) -> Vec<u8> {
     let k = match kind {
         VoteKind::Prevote => 0u8,
         VoteKind::Precommit => 1u8,
     };
-    Hash32::tagged(b"wok/vote/v1", &[&[k], &height.to_le_bytes(), &round.to_le_bytes(), &block.0]).0.to_vec()
+    Hash32::tagged(b"wok/vote/v1", &[&chain.0, &[k], &height.to_le_bytes(), &round.to_le_bytes(), &block.0]).0.to_vec()
 }
 
 impl Vote {
-    pub fn sign(kind: VoteKind, height: u64, round: u32, block: Hash32, key: &crate::keys::IdentityKey) -> Result<Vote> {
-        let signature = key.sign(CTX_ATTEST, &vote_message(kind, height, round, &block))?;
+    pub fn sign(chain: &Hash32, kind: VoteKind, height: u64, round: u32, block: Hash32, key: &crate::keys::IdentityKey) -> Result<Vote> {
+        let signature = key.sign(CTX_ATTEST, &vote_message(chain, kind, height, round, &block))?;
         Ok(Vote { kind, height, round, block, validator: key.id(), signature })
     }
 
-    pub fn verify(&self, pubkey: &[u8]) -> bool {
-        verify_with(pubkey, CTX_ATTEST, &vote_message(self.kind, self.height, self.round, &self.block), &self.signature)
+    pub fn verify(&self, chain: &Hash32, pubkey: &[u8]) -> bool {
+        verify_with(pubkey, CTX_ATTEST, &vote_message(chain, self.kind, self.height, self.round, &self.block), &self.signature)
     }
 }
 
@@ -105,7 +109,8 @@ pub struct Attestation {
     pub signature: Vec<u8>,
 }
 
-/// Precommit signatures of at least a quorum of the committee for `block` in `round`.
+/// Precommit signatures for `block` in `round`, from members with more than two thirds of the
+/// committee's voting power.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct QuorumCertificate {
     pub height: u64,
@@ -117,12 +122,13 @@ pub struct QuorumCertificate {
 impl QuorumCertificate {
     /// Verify against the committee that was in office for this height. Every signer must be a
     /// member, appear once and sign correctly; anything else rejects the whole certificate.
-    pub fn verify(&self, committee: &[CommitteeMember], height: u64, block: &Hash32) -> Result<()> {
+    pub fn verify(&self, chain: &Hash32, committee: &[CommitteeMember], height: u64, block: &Hash32) -> Result<()> {
         if self.height != height || &self.block != block || committee.is_empty() {
             return Err(Error::BadQuorum);
         }
-        let msg = vote_message(VoteKind::Precommit, self.height, self.round, &self.block);
+        let msg = vote_message(chain, VoteKind::Precommit, self.height, self.round, &self.block);
         let mut seen = BTreeSet::new();
+        let mut signed = 0u128;
         for a in &self.signers {
             if !seen.insert(a.validator) {
                 return Err(Error::BadQuorum);
@@ -131,12 +137,18 @@ impl QuorumCertificate {
             if !verify_with(&member.pubkey, CTX_ATTEST, &msg, &a.signature) {
                 return Err(Error::BadQuorum);
             }
+            signed += member.power as u128;
         }
-        if seen.len() < consensus::quorum(committee.len()) {
+        if !consensus::has_quorum(signed, committee_power(committee) as u128) {
             return Err(Error::BadQuorum);
         }
         Ok(())
     }
+}
+
+/// Total voting power of a committee. The whole supply fits a `u64`, so this cannot overflow.
+pub fn committee_power(committee: &[CommitteeMember]) -> u64 {
+    committee.iter().map(|m| m.power).sum()
 }
 
 /// Proof that one validator signed two different blocks for the same (kind, height, round).
@@ -161,7 +173,7 @@ impl DoubleSign {
             return Err(Error::Invalid("evidence does not show two different votes".into()));
         }
         let v = state.validators.get(&a.validator).ok_or(Error::Invalid("evidence names an unknown validator".into()))?;
-        if !a.verify(&v.pubkey) || !b.verify(&v.pubkey) {
+        if !a.verify(&state.genesis_hash, &v.pubkey) || !b.verify(&state.genesis_hash, &v.pubkey) {
             return Err(Error::Invalid("evidence signature invalid".into()));
         }
         if state.slashed.contains(&self.id()) {
@@ -169,6 +181,9 @@ impl DoubleSign {
         }
         if a.height + consensus::EVIDENCE_MAX_AGE_BLOCKS < state.height {
             return Err(Error::Invalid("evidence is too old".into()));
+        }
+        if !state.eligible().iter().any(|v| v.id != a.validator) {
+            return Err(Error::Invalid("the last eligible validator cannot be expelled".into()));
         }
         Ok(())
     }
@@ -193,7 +208,17 @@ impl Block {
     }
 
     pub fn tx_root(&self) -> Hash32 {
-        merkle_root(&self.txs.iter().map(|t| t.txid()).collect::<Vec<_>>())
+        tx_root(&self.txs)
+    }
+
+    /// True when the header commits to exactly this body. A proposal is signed over its header's
+    /// hash alone, so this must hold before a body received from the network is stored under that
+    /// hash: otherwise a relay could pair a good header with a broken body and have the good
+    /// block refused.
+    pub fn body_matches_header(&self) -> bool {
+        self.header.tx_count as usize == self.txs.len()
+            && self.tx_root() == self.header.tx_root
+            && evidence_root(&self.evidence) == self.header.evidence_root
     }
 
     pub fn total_fees(&self) -> Amount {
@@ -201,13 +226,25 @@ impl Block {
     }
 }
 
+/// Root over the block's transactions, signatures included (`Tx::full_hash`).
+pub fn tx_root(txs: &[Tx]) -> Hash32 {
+    merkle_root(&txs.iter().map(|t| t.full_hash()).collect::<Vec<_>>())
+}
+
+/// Root over the block's evidence, both signed votes included.
 pub fn evidence_root(evidence: &[DoubleSign]) -> Hash32 {
-    merkle_root(&evidence.iter().map(|e| e.id()).collect::<Vec<_>>())
+    let leaf = |e: &DoubleSign| Hash32::tagged(b"wok/evidence-full/v1", &[&bincode::serialize(e).expect("evidence")]);
+    merkle_root(&evidence.iter().map(leaf).collect::<Vec<_>>())
 }
 
 /// The leader for `(height, round)`: lowest `H(seed ‖ id ‖ height ‖ round) / weight` over the
-/// committee. The seed is fixed an epoch in advance, so the previous block's producer cannot
+/// committee. The seed is fixed when the epoch starts, so the previous block's producer cannot
 /// steer who leads next. No VRF, no elliptic curve.
+///
+/// What the seed decides is only the order of proposers (and the prover of the day). Who sits on
+/// the committee and what a vote is worth follow stake, so a producer that tried many closing
+/// blocks to find a seed it likes would gain neither votes nor fees. The order is public for the
+/// whole epoch; a leader that is knocked offline costs the chain one 5 s round.
 pub fn leader(seed: Hash32, height: u64, round: u32, committee: &[CommitteeMember]) -> Option<&CommitteeMember> {
     committee
         .iter()
@@ -250,7 +287,7 @@ pub fn fee_split(state: &ChainState, total: u64) -> FeeSplit {
             state
                 .validators
                 .get(&m.id)
-                .map(|v| (!state.is_v6() || !v.jailed) && v.active_epoch >= state.epoch)
+                .map(|v| !v.jailed && v.active_epoch >= state.epoch)
                 .unwrap_or(false)
         })
         .collect();
@@ -326,10 +363,14 @@ pub fn execute_owned(
     let split = fee_split(&next, total);
     next.height = height;
     next.head_time_ms = timestamp_ms;
+    let mut expelled = false;
     for e in evidence {
         e.check(&next)?;
         next.slashed.insert(e.id());
+        let seated = next.committee.iter().any(|m| m.id == e.a.validator);
+        let was_jailed = next.validators.get(&e.a.validator).map(|v| v.jailed).unwrap_or(true);
         next.slash(&e.a.validator);
+        expelled |= seated && !was_jailed;
     }
     let mut seen = BTreeSet::new();
     for tx in txs {
@@ -354,24 +395,24 @@ pub fn execute_owned(
     next.prover_pool = Amount(next.prover_pool.0.saturating_add(split.prover));
     next.expire_prover_bounties(timestamp_ms);
 
-    // Epoch boundary: every EPOCH_BLOCKS blocks, or after 24 h, whichever comes first.
+    // Epoch boundary: every EPOCH_BLOCKS blocks, or after 24 h, whichever comes first. A member
+    // caught voting twice ends the epoch at once, so it keeps its vote for no further block; the
+    // boundary header hands over to the next committee like any other.
     let mut next_committee = Vec::new();
-    if height.is_multiple_of(consensus::EPOCH_BLOCKS) || timestamp_ms.saturating_sub(prev_epoch_start_ms) >= consensus::EPOCH_MAX_MS {
+    if expelled || height.is_multiple_of(consensus::EPOCH_BLOCKS) || timestamp_ms.saturating_sub(prev_epoch_start_ms) >= consensus::EPOCH_MAX_MS {
         let elapsed = timestamp_ms.saturating_sub(prev_epoch_start_ms).max(60_000);
         let rate = next.epoch_tx_count.saturating_mul(60_000) / elapsed;
-        let seed = Hash32::tagged(b"wok/epoch-seed", &[&prev_epoch_seed.0, &prev_epoch_first_block.0]);
         let epoch = prev_epoch + 1;
-        // Protocol 6: pay the closing epoch's base pool first, so rewards restaked from the
-        // delegator pools are not counted in that epoch's base-pool shares; then settle the
-        // delegator pools before the next draw. Protocol 4/5 history keeps the old order.
-        if next.is_v6() {
-            next.distribute_base_pool(height, timestamp_ms)?;
-            next.distribute_delegator_pools(height, timestamp_ms)?;
-        } else {
-            next.distribute_delegator_pools(height, timestamp_ms)?;
-            next.distribute_base_pool(height, timestamp_ms)?;
+        let seed = Hash32::tagged(b"wok/epoch-seed", &[&prev_epoch_seed.0, &prev_epoch_first_block.0, &epoch.to_le_bytes()]);
+        // Pay the closing epoch's base pool first, so rewards restaked from the delegator pools are
+        // not counted in that epoch's base-pool shares; then settle the delegator pools.
+        next.distribute_base_pool(height, timestamp_ms)?;
+        next.distribute_delegator_pools(height, timestamp_ms)?;
+        // Enough validators have joined: the registrar's say ends here, for good.
+        if next.registrar.is_some() && next.eligible().len() >= consensus::OPEN_REGISTRATION_AT {
+            next.open_registration();
         }
-        let committee = next.next_committee(seed, epoch, rate);
+        let committee = next.next_committee();
         if committee.is_empty() {
             return Err(Error::Invalid("no eligible validator left for the next epoch".into()));
         }
@@ -385,6 +426,7 @@ pub fn execute_owned(
         next_committee = committee;
     }
     let roots = if with_roots {
+        next.settle_trees();
         [next.utxo_root(), next.key_state_root(), next.validator_root(), next.stake_root(), next.globals_root()]
     } else {
         [Hash32::ZERO; 5]
@@ -413,13 +455,13 @@ pub fn header_for(
         epoch: state.epoch,
         prev_hash: state.head,
         committee_size: state.committee.len() as u16,
-        quorum: consensus::quorum(state.committee.len()) as u16,
+        committee_power: committee_power(&state.committee),
         utxo_root: d.roots[0],
         key_state_root: d.roots[1],
         validator_root: d.roots[2],
         stake_root: d.roots[3],
         globals_root: d.roots[4],
-        tx_root: merkle_root(&txs.iter().map(|t| t.txid()).collect::<Vec<_>>()),
+        tx_root: tx_root(txs),
         evidence_root: evidence_root(evidence),
         timestamp_ms,
         tx_count: txs.len() as u32,
@@ -436,7 +478,17 @@ pub fn header_for(
 /// Returns the state the block leads to.
 pub fn check_proposal(state: &ChainState, block: &Block, now_ms: u64) -> Result<ChainState> {
     check_header_against(state, block, now_ms)?;
-    finish_proposal(state.clone(), block, true)
+    let next = finish_proposal(state.clone(), block, true)?;
+    // In a debug build, run the block the way the epoch prover does too: trees updated at the end
+    // must give the roots that trees updated at every change gave.
+    #[cfg(debug_assertions)]
+    {
+        let mut deferred = state.clone();
+        deferred.defer_trees();
+        let same = finish_proposal(deferred, block, true).is_ok_and(|s| s.trees_match() && s.head == next.head);
+        assert!(same, "deferred trees disagree at height {}", block.header.height);
+    }
+    Ok(next)
 }
 
 /// [`check_proposal`] for the epoch prover: consumes the state instead of cloning it, and checks
@@ -452,8 +504,7 @@ fn check_header_against(state: &ChainState, block: &Block, now_ms: u64) -> Resul
     let h = &block.header;
     // Not older than the chain (after a fork the old form is refused), not newer than this
     // release (it could not run those rules: it is outdated).
-    let p = protocol_of(h.version);
-    if p < state.protocol || p > PROTOCOL {
+    if h.version < state.protocol || h.version > PROTOCOL {
         return Err(Error::Version(h.version));
     }
     if h.network != state.network {
@@ -476,11 +527,8 @@ fn check_header_against(state: &ChainState, block: &Block, now_ms: u64) -> Resul
     if block.txs.len() > MAX_TXS_PER_BLOCK || block.size() > BLOCK_BYTE_CAP {
         return Err(Error::BlockTooLarge);
     }
-    if h.tx_count as usize != block.txs.len() || block.tx_root() != h.tx_root {
-        return Err(Error::Invalid("tx_root or tx_count mismatch".into()));
-    }
-    if evidence_root(&block.evidence) != h.evidence_root {
-        return Err(Error::Invalid("evidence_root mismatch".into()));
+    if !block.body_matches_header() {
+        return Err(Error::Invalid("the body is not the one the header commits to".into()));
     }
     if block.total_fees() != h.total_fees {
         return Err(Error::Invalid("total_fees mismatch".into()));
@@ -491,8 +539,8 @@ fn check_header_against(state: &ChainState, block: &Block, now_ms: u64) -> Resul
             h.escrow_threshold, state.escrow_threshold.0
         )));
     }
-    if h.committee_size as usize != state.committee.len() || h.quorum as usize != consensus::quorum(state.committee.len()) {
-        return Err(Error::Invalid("committee_size or quorum does not match the committee in office".into()));
+    if h.committee_size as usize != state.committee.len() || h.committee_power != committee_power(&state.committee) {
+        return Err(Error::Invalid("committee_size or committee_power does not match the committee in office".into()));
     }
     let elected = leader(state.epoch_seed, h.height, h.round, &state.committee).ok_or(Error::NotLeader)?;
     if elected.id != h.producer_id {
@@ -504,14 +552,14 @@ fn check_header_against(state: &ChainState, block: &Block, now_ms: u64) -> Resul
 fn finish_proposal(mut state: ChainState, block: &Block, check_roots: bool) -> Result<ChainState> {
     let h = &block.header;
     // A block of a newer protocol is the hard fork: it and every block after it run it.
-    state.enter_protocol(protocol_of(h.version), h.timestamp_ms);
+    state.enter_protocol(h.version, h.timestamp_ms);
     let total_supply = state.total_supply;
     let (mut next, d) = execute_owned(state, &block.txs, &block.evidence, h.timestamp_ms, check_roots)?;
     if d.fee_split != h.fee_split || d.fee_reserve != h.fee_reserve {
         return Err(Error::Invalid("fee split or reserve share does not match the rule".into()));
     }
     if d.next_committee != h.next_committee {
-        return Err(Error::Invalid("next committee does not match the sortition".into()));
+        return Err(Error::Invalid("next committee does not match the rule".into()));
     }
     let roots = [h.utxo_root, h.key_state_root, h.validator_root, h.stake_root, h.globals_root];
     if check_roots && roots != d.roots {
@@ -523,7 +571,7 @@ fn finish_proposal(mut state: ChainState, block: &Block, check_roots: bool) -> R
     // In a debug build, prove that the incremental commitments still equal a rebuild from the
     // maps. A mutation that bypassed a helper would otherwise surface as a silent split later.
     debug_assert!(
-        next.trees_match(),
+        !check_roots || next.trees_match(),
         "state commitment drifted from the maps at height {}",
         h.height
     );
@@ -535,7 +583,7 @@ fn finish_proposal(mut state: ChainState, block: &Block, check_roots: bool) -> R
 /// against the committee in office before the block.
 pub fn apply_block(state: &mut ChainState, block: &Block, now_ms: u64) -> Result<()> {
     let qc = block.qc.as_ref().ok_or(Error::BadQuorum)?;
-    qc.verify(&state.committee, block.header.height, &block.hash())?;
+    qc.verify(&state.genesis_hash, &state.committee, block.header.height, &block.hash())?;
     let next = check_proposal(state, block, now_ms)?;
     *state = next;
     Ok(())

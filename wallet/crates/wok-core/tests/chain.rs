@@ -83,7 +83,7 @@ impl Chain {
             .iter()
             .take(signers)
             .map(|m| {
-                let v = Vote::sign(VoteKind::Precommit, h, 0, digest, self.key_of(&m.id)).unwrap();
+                let v = Vote::sign(&self.state.genesis_hash, VoteKind::Precommit, h, 0, digest, self.key_of(&m.id)).unwrap();
                 Attestation { validator: m.id, signature: v.signature }
             })
             .collect();
@@ -91,8 +91,8 @@ impl Chain {
     }
 
     fn commit_block(&mut self, mut block: Block) -> wok_core::Result<()> {
-        let q = consensus::quorum(self.state.committee.len());
-        self.certify(&mut block, q);
+        let all = self.state.committee.len();
+        self.certify(&mut block, all);
         apply_block(&mut self.state, &block, self.now)?;
         self.now += 2_000;
         Ok(())
@@ -113,7 +113,7 @@ impl Chain {
     fn raw(&self, kind: TxKind, outputs: Vec<Output>, action: Option<Action>) -> Tx {
         let u = self.state.utxos.values().find(|u| u.output.address == faucet_addr() && u.output.release == Release::Immediate).unwrap();
         let mut tx = Tx::new(kind, NETWORK_DEV);
-        tx.inputs.push(Input::new(u.outpoint.txid, u.outpoint.index, 0));
+        tx.inputs.push(Input::new(u.outpoint.txid, u.outpoint.index));
         tx.outputs = outputs;
         tx.action = action;
         tx.fee = Amount(5 * UNIT);
@@ -372,8 +372,9 @@ fn trust_self_needs_proof_of_ownership() {
 fn rotate_moves_everything_and_freezes_the_old_key() {
     let mut chain = Chain::new();
     let fresh = addr(&user(7), AddressKind::Direct);
-    let tx = wallet::build_rotate(&chain.state, &faucet(), &faucet_addr(), &fresh, 0, chain.now).unwrap();
-    chain.commit(vec![tx]).unwrap();
+    let txs = wallet::build_rotate(&chain.state, &faucet(), &faucet_addr(), &fresh, 0, chain.now).unwrap();
+    assert_eq!(txs.len(), 1);
+    chain.commit(txs).unwrap();
     assert_eq!(chain.state.balance(&faucet_addr()).0, Amount::ZERO);
     assert!(chain.state.balance(&fresh).0 > Amount::from_wok(899_000_000));
     assert!(chain.state.policy(&faucet_addr()).frozen);
@@ -408,6 +409,12 @@ fn fund_reserve(chain: &mut Chain) {
     chain.now += DAY + 1_000;
 }
 
+/// Put the reserve at a chosen size, keeping the supply check honest.
+fn set_reserve(chain: &mut Chain, to: Amount) {
+    chain.state.total_supply = Amount(chain.state.total_supply.0 - chain.state.reserve.0 + to.0);
+    chain.state.reserve = to;
+}
+
 /// An address holding exactly one coin, nothing else liquid.
 fn one_coin(chain: &mut Chain, n: u8, amount: Amount) -> (WalletKeys, Address, OutPoint) {
     let k = user(n);
@@ -419,7 +426,7 @@ fn one_coin(chain: &mut Chain, n: u8, amount: Amount) -> (WalletKeys, Address, O
 
 fn reserve_tx(op: OutPoint, amount: Amount, keys: &WalletKeys, to: Address, fee: Amount) -> Tx {
     let mut tx = Tx::new(TxKind::Transfer, NETWORK_DEV);
-    tx.inputs.push(Input::new(op.txid, op.index, 0));
+    tx.inputs.push(Input::new(op.txid, op.index));
     tx.outputs.push(Output::immediate(to, amount));
     tx.fee = fee;
     tx.fee_source = FeeSource::Reserve;
@@ -460,12 +467,13 @@ fn the_reserve_is_refused_to_a_sender_with_other_liquid_coins() {
 fn the_reserve_daily_cap_is_enforced() {
     let mut chain = Chain::with_validators(4, |_| None);
     fund_reserve(&mut chain);
-    let allowance = chain.state.reserve.0 / 100;
-    let fee = Amount((allowance / 2).max(consensus::MIN_FEE.0));
     let (k1, _, op1) = one_coin(&mut chain, 21, Amount::from_wok(2));
     let (k2, _, op2) = one_coin(&mut chain, 22, Amount::from_wok(2));
     let (k3, _, op3) = one_coin(&mut chain, 23, Amount::from_wok(2));
     let to = addr(&user(30), AddressKind::Direct);
+    // 1 % of this reserve pays two of these fees, not three.
+    let fee = reserve_tx(op1, Amount::from_wok(2), &k1, to, consensus::MIN_FEE).fee;
+    set_reserve(&mut chain, Amount(fee.0 * 250));
     chain.commit(vec![reserve_tx(op1, Amount::from_wok(2), &k1, to, fee)]).unwrap();
     chain.commit(vec![reserve_tx(op2, Amount::from_wok(2), &k2, to, fee)]).unwrap();
     let third = reserve_tx(op3, Amount::from_wok(2), &k3, to, fee);
@@ -504,7 +512,7 @@ fn a_registered_validator_joins_the_committee_at_the_next_epoch() {
     let mut chain = Chain::new();
     let newcomer = IdentityKey::from_seed([0x55; 32]);
     let reward = addr(&user(40), AddressKind::Direct);
-    let tx = wallet::build_register(&chain.state, &faucet(), &faucet_addr(), newcomer.public_bytes(), reward, Amount::from_wok(15_000), 0, chain.now).unwrap();
+    let tx = wallet::build_register(&chain.state, &faucet(), &faucet_addr(), &newcomer, reward, Amount::from_wok(15_000), 0, chain.now).unwrap();
     chain.commit(vec![tx]).unwrap();
     assert!(chain.state.validators.contains_key(&newcomer.id()));
     assert_eq!(chain.state.committee.len(), 1, "not before the epoch ends");
@@ -519,7 +527,7 @@ fn a_registered_validator_joins_the_committee_at_the_next_epoch() {
 fn a_registration_below_the_minimum_bond_is_refused() {
     let chain = Chain::new();
     let k = IdentityKey::from_seed([0x56; 32]);
-    assert!(wallet::build_register(&chain.state, &faucet(), &faucet_addr(), k.public_bytes(), faucet_addr(), Amount::from_wok(10), 0, chain.now).is_err());
+    assert!(wallet::build_register(&chain.state, &faucet(), &faucet_addr(), &k, faucet_addr(), Amount::from_wok(10), 0, chain.now).is_err());
 }
 
 #[test]
@@ -527,8 +535,8 @@ fn equivocation_evidence_slashes_into_the_reserve_and_jails() {
     let mut chain = Chain::with_validators(4, |_| None);
     let bad = chain.state.committee[1].id;
     let key = chain.key_of(&bad);
-    let a = Vote::sign(VoteKind::Prevote, 5, 0, wok_core::Hash32::of(b"x"), key).unwrap();
-    let b = Vote::sign(VoteKind::Prevote, 5, 0, wok_core::Hash32::of(b"y"), key).unwrap();
+    let a = Vote::sign(&chain.state.genesis_hash, VoteKind::Prevote, 5, 0, wok_core::Hash32::of(b"x"), key).unwrap();
+    let b = Vote::sign(&chain.state.genesis_hash, VoteKind::Prevote, 5, 0, wok_core::Hash32::of(b"y"), key).unwrap();
     let ev = DoubleSign { a, b };
     let stake = chain.state.validators[&bad].stake;
     let block = chain.build(vec![], vec![ev.clone()]).unwrap();
@@ -542,18 +550,12 @@ fn equivocation_evidence_slashes_into_the_reserve_and_jails() {
 }
 
 #[test]
-fn a_labelled_entity_never_holds_a_third_of_the_seats() {
-    // 7 validators, 4 of them "founder": the founder gets at most 2 seats of 7.
-    let chain = Chain::with_validators(7, |i| if i < 4 { Some("founder".into()) } else { None });
-    let founder_seats = chain
-        .state
-        .committee
-        .iter()
-        .filter(|m| chain.state.validators[&m.id].entity.as_deref() == Some("founder"))
-        .count();
-    assert!(founder_seats * 3 < chain.state.committee.len(), "{founder_seats} of {}", chain.state.committee.len());
+fn the_share_of_votes_of_a_labelled_entity_is_published() {
+    // 7 equal validators, 5 of them "founder": the figure says that it finalises alone.
+    let chain = Chain::with_validators(7, |i| if i < 5 { Some("founder".into()) } else { None });
     let m = chain.state.metrics();
-    assert!(m.largest_entity_seat_share_bps < 3_334);
+    assert!((7_100..7_200).contains(&m.largest_entity_seat_share_bps), "{}", m.largest_entity_seat_share_bps);
+    assert!(!m.permissioned);
 }
 
 #[test]
@@ -610,9 +612,9 @@ fn regression_one_validator_cannot_finalise_alone() {
         }
     }
     assert_eq!(apply_block(&mut chain.state, &block, chain.now).unwrap_err(), Error::BadQuorum);
-    // A header that claims a smaller quorum is refused before the certificate matters.
+    // A header that claims less voting power is refused before the certificate matters.
     let mut block = chain.build(vec![], vec![]).unwrap();
-    block.header.quorum = 1;
+    block.header.committee_power = 1;
     chain.certify(&mut block, 4);
     assert!(apply_block(&mut chain.state, &block, chain.now).is_err());
 }
@@ -933,7 +935,7 @@ fn the_state_commitment_tracks_every_mutation_and_survives_a_reload() {
 fn the_15_percent_cap_binds_selection_weight() {
     let mut chain = Chain::with_validators(4, |_| None);
     let big = IdentityKey::from_seed([0x66; 32]);
-    let tx = wallet::build_register(&chain.state, &faucet(), &faucet_addr(), big.public_bytes(), addr(&user(41), AddressKind::Direct), Amount::from_wok(250_000_000), 0, chain.now).unwrap();
+    let tx = wallet::build_register(&chain.state, &faucet(), &faucet_addr(), &big, addr(&user(41), AddressKind::Direct), Amount::from_wok(250_000_000), 0, chain.now).unwrap();
     chain.commit(vec![tx]).unwrap();
     let total: u128 = chain.state.eligible().iter().map(|v| v.stake.0 as u128).sum();
     let cap = (total * 1_500 / 10_000) as u64;
@@ -953,7 +955,7 @@ fn the_15_percent_cap_binds_selection_weight() {
 
 /// H1: an address whose coins are all bonded (the dev genesis validator's reward address holds
 /// 100 M staked and nothing liquid) can still turn restaking off and unstake: the fee comes out
-/// of its stake. With liquid coins the stake-paid form is refused.
+/// of its stake.
 #[test]
 fn a_fully_staked_address_pays_its_fee_from_stake() {
     let mut chain = Chain::new();
@@ -971,14 +973,13 @@ fn a_fully_staked_address_pays_its_fee_from_stake() {
     assert_eq!(chain.state.supply_now(), chain.state.total_supply);
     // A forged signature is refused.
     let mut bad = wallet::build_set_compound(&chain.state, &rk, &reward, true, chain.state.height, chain.now).unwrap();
-    if let Some(Action::FromStake { sig, .. }) = &mut bad.action {
-        sig[10] ^= 1;
-    }
+    bad.spend_sig[10] ^= 1;
     assert!(chain.state.check_mempool(&bad, chain.now).is_err());
-    // Once it holds liquid coins, the ordinary path is required.
+    // Once it holds liquid coins, the wallet uses the ordinary form again.
     chain.send(&faucet(), reward, Amount::from_wok(10), false).unwrap();
-    let tx = wallet::build_from_stake(&chain.state, &rk, &reward, Action::SetCompound { on: true }, None, chain.state.height, chain.now).unwrap();
-    assert!(chain.state.check_mempool(&tx, chain.now).is_err(), "liquid coins pay the fee");
+    let tx = wallet::build_set_compound(&chain.state, &rk, &reward, true, chain.state.height, chain.now).unwrap();
+    assert!(!matches!(tx.action, Some(Action::FromStake { .. })));
+    chain.commit(vec![tx]).unwrap();
 }
 
 #[test]
@@ -1078,35 +1079,343 @@ fn a_staked_founder_allocation_earns_while_it_vests() {
     assert_eq!(chain.state.supply_now(), chain.state.total_supply);
 }
 
-/// The hard fork on a running 1.2 chain: a 1.3 node's mempool already takes protocol 5
-/// transactions (a fee paid from stake included), and its first block switches the chain.
+// ------------------------------------------------------------------ audit of 2026-12-15
+
+/// A founder with 100 M WOK and three outsiders at the minimum bond.
+fn founder_and_three_small() -> (Chain, [u8; 32]) {
+    let ids: Vec<IdentityKey> = (0..4u8).map(|i| IdentityKey::from_seed([0x30 + i; 32])).collect();
+    let mut spec = GenesisSpec::dev();
+    let small = 10_000 * UNIT;
+    spec.validators = ids
+        .iter()
+        .enumerate()
+        .map(|(i, v)| GenesisValidator {
+            pubkey: v.public_bytes(),
+            reward: addr(&user(200 + i as u8), AddressKind::Direct),
+            stake: Amount(if i == 0 { 100_000_000 * UNIT - 3 * small } else { small }),
+            entity: None,
+            locked_until_ms: None,
+        })
+        .collect();
+    let big = ids[0].id();
+    let (_, state) = genesis::build(&spec).unwrap();
+    (Chain { state, now: spec.timestamp_ms + 60_000, ids }, big)
+}
+
+/// Votes follow stake. Counted by seats, three validators with 30 000 WOK between them would
+/// outvote one with 99.97 M and own the chain.
 #[test]
-fn the_first_1_3_block_switches_a_running_chain() {
-    let mut chain = Chain::new();
-    assert_eq!(chain.state.protocol, 4, "the dev genesis is a 1.2 genesis");
-    let v = chain.state.committee[0].id;
-    let rk = WalletKeys::from_seeds([0x11; 32], [0x12; 32]);
-    let reward = chain.state.validators[&v].reward_address;
-    let tx = wallet::build_set_compound(&chain.state, &rk, &reward, false, chain.state.height, chain.now).unwrap();
-    assert!(matches!(tx.action, Some(Action::FromStake { .. })), "a 1.3 wallet uses protocol 5 at once");
-    chain.state.check_mempool(&tx, chain.now).unwrap();
-    let at = chain.now;
+fn three_small_validators_cannot_outvote_a_large_one() {
+    let (mut chain, big) = founder_and_three_small();
+    assert_eq!(chain.state.committee.len(), 4);
+    let mut block = chain.build(vec![], vec![]).unwrap();
+    chain.certify(&mut block, 4);
+    let all = block.qc.clone().unwrap();
+    let only = |keep: &dyn Fn(&[u8; 32]) -> bool| {
+        let mut b = block.clone();
+        let mut qc = all.clone();
+        qc.signers.retain(|s| keep(&s.validator));
+        b.qc = Some(qc);
+        b
+    };
+    let small_ones = only(&|id| *id != big);
+    assert_eq!(small_ones.qc.as_ref().unwrap().signers.len(), 3);
+    assert_eq!(apply_block(&mut chain.state.clone(), &small_ones, chain.now).unwrap_err(), Error::BadQuorum);
+    apply_block(&mut chain.state, &only(&|id| *id == big), chain.now).unwrap();
+    // Fees and turns to propose still use the capped weight.
+    let m = chain.state.committee.iter().find(|m| m.id == big).unwrap();
+    assert!(m.weight < m.power / 6);
+}
+
+fn permissioned(n: u8) -> (Chain, WalletKeys, Address) {
+    let mut chain = Chain::with_validators(n, |_| None);
+    let k = user(90);
+    let a = addr(&k, AddressKind::Direct);
+    chain.state.registrar = Some(a);
+    chain.send(&faucet(), a, Amount::from_wok(100), false).unwrap();
+    (chain, k, a)
+}
+
+#[test]
+fn while_the_network_starts_only_admitted_validators_register() {
+    let (mut chain, rk, ra) = permissioned(4);
+    let newcomer = IdentityKey::from_seed([0x55; 32]);
+    let reward = addr(&user(40), AddressKind::Direct);
+    let register = |c: &Chain, k: &IdentityKey| {
+        wallet::build_register(&c.state, &faucet(), &faucet_addr(), k, reward, Amount::from_wok(15_000), c.state.height, c.now).unwrap()
+    };
+    assert!(chain.state.check_mempool(&register(&chain, &newcomer), chain.now).is_err(), "not admitted yet");
+    // Only the registrar admits.
+    let stranger = wallet::build_admit(&chain.state, &faucet(), &faucet_addr(), newcomer.id(), true, 0, chain.now).unwrap();
+    assert!(chain.state.check_mempool(&stranger, chain.now).is_err());
+    let root = chain.state.globals_root();
+    let tx = wallet::build_admit(&chain.state, &rk, &ra, newcomer.id(), true, chain.state.height, chain.now).unwrap();
     chain.commit(vec![tx]).unwrap();
-    assert_eq!(chain.state.protocol, wok_core::PROTOCOL);
-    assert_eq!(chain.state.protocol_since_ms, at);
-    assert!(!chain.state.stakes[&reward].compound());
-    chain.send(&faucet(), addr(&user(91), AddressKind::Direct), Amount::from_wok(4_000), false).unwrap();
+    assert_ne!(root, chain.state.globals_root());
+    let tx = register(&chain, &newcomer);
+    chain.commit(vec![tx]).unwrap();
+    assert!(chain.state.validators.contains_key(&newcomer.id()));
+    assert!(chain.state.admitted.is_empty(), "an admission is used once");
+    // Opening registration is for good.
+    let tx = wallet::build_open_registration(&chain.state, &rk, &ra, chain.state.height, chain.now).unwrap();
+    chain.commit(vec![tx]).unwrap();
+    assert!(chain.state.registrar.is_none());
+    let tx = register(&chain, &IdentityKey::from_seed([0x57; 32]));
+    chain.commit(vec![tx]).unwrap();
     assert_eq!(chain.state.supply_now(), chain.state.total_supply);
 }
 
-/// A 1.2 genesis keeps its hash; one that uses a protocol 5 field gets a new one.
 #[test]
-fn a_1_2_genesis_keeps_its_hash() {
-    let spec = GenesisSpec::dev();
-    let mut v5 = spec.clone();
-    v5.protocol = Some(wok_core::PROTOCOL);
-    assert_ne!(spec.hash(), v5.hash());
-    let mut commission = spec.clone();
-    commission.commission_bps = 500;
-    assert_ne!(spec.hash(), commission.hash());
+fn registration_opens_by_itself_with_enough_validators() {
+    let (mut few, ..) = permissioned(4);
+    few.now += consensus::EPOCH_MAX_MS;
+    few.commit(vec![]).unwrap();
+    assert!(few.state.registrar.is_some());
+    let (mut many, ..) = permissioned(consensus::OPEN_REGISTRATION_AT as u8);
+    many.now += consensus::EPOCH_MAX_MS;
+    many.commit(vec![]).unwrap();
+    assert!(many.state.registrar.is_none());
+}
+
+/// Without the validator key's signature anyone could register somebody else's public key and own
+/// its record, its fees and its bond rules.
+#[test]
+fn a_validator_key_must_sign_its_own_registration() {
+    let mut chain = Chain::new();
+    let victim = IdentityKey::from_seed([0x58; 32]);
+    let good = wallet::build_register(&chain.state, &faucet(), &faucet_addr(), &victim, faucet_addr(), Amount::from_wok(15_000), 0, chain.now).unwrap();
+    let mut forged = good.clone();
+    if let Some(Action::Register { sig, .. }) = &mut forged.action {
+        let msg = wok_core::tx::signing_message(&good.txid());
+        *sig = IdentityKey::from_seed([0x59; 32]).sign(wok_core::CTX_ATTEST, &msg).unwrap();
+    }
+    forged.sign_spend(&faucet()).unwrap();
+    assert!(chain.state.check_mempool(&forged, chain.now).is_err());
+    chain.commit(vec![good]).unwrap();
+}
+
+/// A stake-paid action spends no coin, so its counter is what stops a second use.
+#[test]
+fn a_stake_paid_action_cannot_be_replayed() {
+    let mut chain = Chain::new();
+    let v = chain.state.committee[0].id;
+    let rk = WalletKeys::from_seeds([0x11; 32], [0x12; 32]);
+    let reward = chain.state.validators[&v].reward_address;
+    let part = wallet::build_unstake_part(&chain.state, &rk, &reward, v, Amount::from_wok(1_000), chain.state.height, chain.now).unwrap();
+    assert!(matches!(part.action, Some(Action::FromStake { nonce: 0, .. })));
+    chain.commit(vec![part.clone()]).unwrap();
+    assert_eq!(chain.state.stakes[&reward].nonce, 1);
+    assert!(chain.state.check_mempool(&part, chain.now).is_err());
+    assert!(chain.build(vec![part], vec![]).is_err());
+    // The next one, with the next number, is fine.
+    let part = wallet::build_unstake_part(&chain.state, &rk, &reward, v, Amount::from_wok(1_000), chain.state.height, chain.now).unwrap();
+    chain.commit(vec![part]).unwrap();
+    assert_eq!(chain.state.stakes[&reward].unbonding.len(), 2);
+}
+
+/// The way out after a compromise must work for an address that holds more coins than one
+/// transaction can take, and must not be blocked by a coin that arrives meanwhile.
+#[test]
+fn rotation_copes_with_many_coins_and_late_arrivals() {
+    let mut chain = Chain::new();
+    let old = user(60);
+    let a = addr(&old, AddressKind::Direct);
+    let outputs = |n: usize| vec![Output::immediate(a, Amount(UNIT)); n];
+    for _ in 0..2 {
+        let mut tx = chain.raw(TxKind::Transfer, outputs(200), None);
+        tx.outputs.push(Output::immediate(faucet_addr(), Amount::from_wok(800_000_000)));
+        tx.sign_spend(&faucet()).unwrap();
+        if chain.state.check_mempool(&tx, chain.now).is_err() {
+            // The change is whatever is left of the faucet's coin.
+            let coin = chain.state.utxos_of(&faucet_addr())[0].output.amount.0;
+            tx.outputs.last_mut().unwrap().amount = Amount(coin - 200 * UNIT - tx.fee.0);
+            tx.sign_spend(&faucet()).unwrap();
+        }
+        chain.commit(vec![tx]).unwrap();
+    }
+    let held = chain.state.utxos_of(&a).len();
+    assert!(held > consensus::MAX_INPUTS, "{held}");
+    let fresh = addr(&user(61), AddressKind::Direct);
+    let both = wallet::build_rotate(&chain.state, &old, &a, &fresh, chain.state.height, chain.now).unwrap();
+    assert_eq!(both.len(), 2);
+    // A late coin does not invalidate the waiting rotation.
+    chain.send(&faucet(), a, Amount::from_wok(1), false).unwrap();
+    chain.commit(both).unwrap();
+    assert!(chain.state.policy(&a).frozen);
+    assert_eq!(chain.state.balance(&a).0, Amount::from_wok(1), "only the late coin is left");
+    let late = wallet::build_rotate(&chain.state, &old, &a, &fresh, chain.state.height, chain.now).unwrap();
+    chain.commit(late).unwrap();
+    assert_eq!(chain.state.balance(&a).0, Amount::ZERO);
+    assert_eq!(chain.state.supply_now(), chain.state.total_supply);
+}
+
+/// One signature covers every input, so spending many coins costs little more than spending one.
+#[test]
+fn many_inputs_need_one_signature() {
+    let mut chain = Chain::new();
+    let k = user(63);
+    let a = addr(&k, AddressKind::Direct);
+    for _ in 0..8 {
+        chain.send(&faucet(), a, Amount::from_wok(10), false).unwrap();
+    }
+    let tx = build_transfer(&chain.state, &k, &a, &faucet_addr(), Amount::from_wok(75), false, None, chain.state.height, chain.now).unwrap();
+    assert_eq!(tx.inputs.len(), 8);
+    assert!(tx.size() < 6_500, "{}", tx.size());
+    // Coins of two addresses cannot be mixed under one signature.
+    let mut mixed = tx.clone();
+    let other = chain.state.utxos_of(&faucet_addr())[0].outpoint;
+    mixed.inputs.push(Input::new(other.txid, other.index));
+    mixed.sign_spend(&k).unwrap();
+    assert!(chain.state.check_mempool(&mixed, chain.now).is_err());
+    chain.commit(vec![tx]).unwrap();
+}
+
+#[test]
+fn the_reserve_pays_the_minimum_fee_only() {
+    let mut chain = Chain::with_validators(4, |_| None);
+    fund_reserve(&mut chain);
+    let (k, _, op) = one_coin(&mut chain, 11, Amount::from_wok(3));
+    let to = addr(&user(12), AddressKind::Direct);
+    let exact = reserve_tx(op, Amount::from_wok(3), &k, to, consensus::MIN_FEE);
+    let generous = reserve_tx(op, Amount::from_wok(3), &k, to, Amount(exact.fee.0 + 1));
+    assert!(matches!(chain.state.check_mempool(&generous, chain.now).unwrap_err(), Error::ReserveRefused(_)));
+    chain.state.check_mempool(&exact, chain.now).unwrap();
+}
+
+#[test]
+fn tiny_and_endless_unstakes_are_refused() {
+    let mut chain = Chain::new();
+    let v = chain.state.committee[0].id;
+    let tx = wallet::build_stake(&chain.state, &faucet(), &faucet_addr(), v, Amount::from_wok(5_000), chain.state.height, chain.now).unwrap();
+    chain.commit(vec![tx]).unwrap();
+    let part = |c: &Chain, a: Amount| wallet::build_unstake_part(&c.state, &faucet(), &faucet_addr(), v, a, c.state.height, c.now).unwrap();
+    assert!(chain.state.check_mempool(&part(&chain, Amount(1)), chain.now).is_err());
+    for _ in 0..consensus::MAX_UNBONDING_ENTRIES {
+        let tx = part(&chain, consensus::MIN_UNSTAKE);
+        chain.commit(vec![tx]).unwrap();
+    }
+    assert!(chain.state.check_mempool(&part(&chain, consensus::MIN_UNSTAKE), chain.now).is_err());
+}
+
+/// An operator bonded at exactly the minimum, with nothing liquid, must be able to turn restaking
+/// off: otherwise it could never reach a coin again without giving up its validator.
+#[test]
+fn an_operator_at_the_minimum_bond_can_turn_restaking_off() {
+    let (mut chain, _) = founder_and_three_small();
+    set_reserve(&mut chain, Amount::from_wok(1_000));
+    let rk = user(201);
+    let a = addr(&rk, AddressKind::Direct);
+    assert_eq!(chain.state.stakes[&a].amount, Amount::from_wok(10_000));
+    let on_chain = wallet::build_set_compound(&chain.state, &rk, &a, false, chain.state.height, chain.now).unwrap();
+    assert_eq!(on_chain.fee_source, FeeSource::Reserve);
+    chain.commit(vec![on_chain]).unwrap();
+    assert!(!chain.state.stakes[&a].compound());
+    assert!(chain.state.stakes[&a].amount >= Amount::from_wok(10_000), "the bond is untouched");
+    // Nothing else is on the reserve.
+    let mut other = wallet::build_from_stake(&chain.state, &rk, &a, Action::SetCompound { on: true }, None, chain.state.height, chain.now).unwrap();
+    other.fee_source = FeeSource::Reserve;
+    other.sign_spend(&rk).unwrap();
+    assert!(chain.state.check_mempool(&other, chain.now).is_err());
+}
+
+#[test]
+fn a_prover_must_hold_stake() {
+    let mut chain = Chain::new();
+    let v = chain.state.committee[0].id;
+    let opt_in = |c: &Chain| wallet::build_prover_opt_in(&c.state, &faucet(), &faucet_addr(), true, c.state.height, c.now).unwrap();
+    assert!(chain.state.check_mempool(&opt_in(&chain), chain.now).is_err(), "a free address is not in the draw");
+    let tx = wallet::build_stake(&chain.state, &faucet(), &faucet_addr(), v, consensus::MIN_PROVER_STAKE, chain.state.height, chain.now).unwrap();
+    chain.commit(vec![tx]).unwrap();
+    let tx = opt_in(&chain);
+    chain.commit(vec![tx]).unwrap();
+    assert!(chain.state.provers.contains(&faucet_addr()));
+}
+
+fn double_sign(chain: &Chain, id: &[u8; 32]) -> DoubleSign {
+    let vote = |b: &[u8]| {
+        Vote::sign(&chain.state.genesis_hash, VoteKind::Prevote, 5, 0, wok_core::Hash32::of(b), chain.key_of(id)).unwrap()
+    };
+    DoubleSign { a: vote(b"x"), b: vote(b"y") }
+}
+
+/// A member caught voting twice votes on no later block: the epoch ends with the block that
+/// carries the evidence.
+#[test]
+fn a_jailed_member_loses_its_vote_at_once() {
+    let mut chain = Chain::with_validators(4, |_| None);
+    let bad = chain.state.committee[1].id;
+    let block = chain.build(vec![], vec![double_sign(&chain, &bad)]).unwrap();
+    assert!(block.header.is_epoch_boundary());
+    chain.commit_block(block).unwrap();
+    assert_eq!(chain.state.epoch, 1);
+    assert!(chain.state.committee.iter().all(|m| m.id != bad));
+    assert_eq!(chain.state.committee.len(), 3);
+    chain.commit(vec![]).unwrap();
+    assert_eq!(chain.state.supply_now(), chain.state.total_supply);
+}
+
+/// Expelling the only validator would end the chain, so a block cannot do it.
+#[test]
+fn the_last_validator_is_not_expelled() {
+    let chain = Chain::new();
+    let only = chain.state.committee[0].id;
+    assert!(chain.build(vec![], vec![double_sign(&chain, &only)]).is_err());
+}
+
+/// The same key may run a validator on two networks; its votes on one are not evidence on the other.
+#[test]
+fn votes_are_bound_to_their_chain() {
+    let chain = Chain::with_validators(4, |_| None);
+    let id = chain.state.committee[0].id;
+    let other = wok_core::Hash32::of(b"another chain");
+    let vote = |b: &[u8]| Vote::sign(&other, VoteKind::Prevote, 5, 0, wok_core::Hash32::of(b), chain.key_of(&id)).unwrap();
+    assert!(chain.build(vec![], vec![DoubleSign { a: vote(b"x"), b: vote(b"y") }]).is_err());
+}
+
+/// A relay that swaps a signature inside a block gets a body that no longer belongs to the header,
+/// rather than a block that looks validly proposed and fails.
+#[test]
+fn a_block_commits_to_the_signatures_it_carries() {
+    let chain = Chain::new();
+    let to = addr(&user(1), AddressKind::Direct);
+    let tx = build_transfer(&chain.state, &faucet(), &faucet_addr(), &to, Amount::from_wok(1), false, None, 0, chain.now).unwrap();
+    let mut block = chain.build(vec![tx], vec![]).unwrap();
+    assert!(block.body_matches_header());
+    block.txs[0].spend_sig[0] ^= 1;
+    assert!(!block.body_matches_header());
+}
+
+/// Everything that tells one chain from another, or one rule set from another, is in the root.
+#[test]
+fn the_globals_root_covers_the_identity_of_the_chain() {
+    let chain = Chain::new();
+    let root = chain.state.globals_root();
+    let changed = |f: &dyn Fn(&mut ChainState)| {
+        let mut st = chain.state.clone();
+        f(&mut st);
+        st.globals_root() != root
+    };
+    assert!(changed(&|s| s.protocol += 1));
+    assert!(changed(&|s| s.protocol_since_ms += 1));
+    assert!(changed(&|s| s.network ^= 1));
+    assert!(changed(&|s| s.genesis_hash.0[0] ^= 1));
+    assert!(changed(&|s| s.fees_paid.0 += 1));
+    assert!(changed(&|s| s.commission_bps += 1));
+    assert!(changed(&|s| s.registrar = Some(faucet_addr())));
+    assert!(changed(&|s| s.admitted.insert([1; 32]).then_some(()).unwrap()));
+}
+
+#[test]
+fn the_address_index_matches_a_full_scan() {
+    let mut chain = Chain::new();
+    for i in 0..5 {
+        chain.send(&faucet(), addr(&user(40 + i % 2), AddressKind::Direct), Amount::from_wok(10), false).unwrap();
+    }
+    let back = ChainState::decode(&bincode::serialize(&chain.state).unwrap()).unwrap();
+    let plain: ChainState = bincode::deserialize(&bincode::serialize(&chain.state).unwrap()).unwrap();
+    for a in [faucet_addr(), addr(&user(40), AddressKind::Direct), addr(&user(41), AddressKind::Direct), addr(&user(42), AddressKind::Direct)] {
+        let ops = |s: &ChainState| s.utxos_of(&a).iter().map(|u| u.outpoint).collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(ops(&chain.state), ops(&plain), "kept in step");
+        assert_eq!(ops(&back), ops(&plain), "rebuilt on load");
+    }
 }

@@ -21,25 +21,43 @@ use wok_core::Hash32;
 mod image_id;
 pub use image_id::EPOCH_IMAGE_ID;
 
-/// The protocol 5 (release 1.3.0) guest image id. A protocol 6 node still accepts proofs of
-/// pre-fork epochs made by that guest when the chain's `proof_images` set is empty, so an
-/// upgrade does not orphan historical proofs. Hex `29376d75…66eaa5b2` (see docs/EPOCH-PROOF.md).
-pub const PROTOCOL5_EPOCH_IMAGE_ID: [u32; 8] = [
-    0x756d3729, 0x2a4cae63, 0x14ec2f8c, 0x4801ecac, 0x01f7df39, 0x3aaf34cb, 0xaaabe749, 0xb2a5ea66,
-];
+/// A fingerprint of everything the epoch guest is compiled from, under the `wallet` folder: the
+/// consensus rules, the guest itself, its vendored code and its lock file. Line endings do not count.
+pub fn guest_sources(wallet: &std::path::Path) -> std::io::Result<String> {
+    fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) -> std::io::Result<()> {
+        for e in std::fs::read_dir(dir)? {
+            let p = e?.path();
+            if !p.is_dir() {
+                out.push(p);
+            } else if p.file_name().map(|n| n != "target").unwrap_or(true) {
+                walk(&p, out)?;
+            }
+        }
+        Ok(())
+    }
+    let mut files = vec![wallet.join("crates/wok-core/Cargo.toml")];
+    walk(&wallet.join("crates/wok-core/src"), &mut files)?;
+    walk(&wallet.join("zk/methods/guest"), &mut files)?;
+    let mut list = Vec::new();
+    for f in files {
+        let name = f.strip_prefix(wallet).unwrap_or(&f).to_string_lossy().replace('\\', "/");
+        let text: Vec<u8> = std::fs::read(&f)?.into_iter().filter(|b| *b != b'\r').collect();
+        list.push((name, Hash32::tagged(b"wok/guest-source", &[&text]).0));
+    }
+    list.sort();
+    let mut all = Vec::new();
+    for (name, hash) in list {
+        all.extend_from_slice(name.as_bytes());
+        all.push(0);
+        all.extend_from_slice(&hash);
+    }
+    Ok(Hash32::tagged(b"wok/guest-sources", &[&all]).to_hex())
+}
 
-/// The protocol 4 (release 1.2) guest image id. Hex `a7806898…b231d687` (see docs/EPOCH-PROOF.md).
-pub const LEGACY_EPOCH_IMAGE_ID: [u32; 8] = [
-    0x986880a7, 0x9833825b, 0x4ca994b6, 0xa3d38fa6, 0xfb6fca5c, 0xba5c8e5d, 0xb3e0be72, 0x87d631b2,
-];
-
-/// The image ids accepted when the chain's `proof_images` set is empty: the current guest and
-/// the guests of the earlier protocols (protocol 5 = 1.3.0, protocol 4 = 1.2), deduplicated so a
-/// not-yet-rebuilt constant does not list one id three times.
+/// The image ids accepted when the chain's `proof_images` set is empty. A hard fork that changes
+/// the epoch program lists both images in genesis state, so earlier proofs stay valid.
 pub fn accepted_image_ids() -> Vec<[u32; 8]> {
-    let mut ids = vec![EPOCH_IMAGE_ID, PROTOCOL5_EPOCH_IMAGE_ID, LEGACY_EPOCH_IMAGE_ID];
-    ids.dedup();
-    ids
+    vec![EPOCH_IMAGE_ID]
 }
 
 /// A succinct receipt is about 200–250 KiB; anything far larger is refused before decoding.
@@ -203,6 +221,14 @@ mod tests {
             reward_to: wok_core::Address::from_hash(wok_core::AddressKind::Direct, [0u8; 32], 3),
             verified_image: None,
         }
+    }
+
+    /// The shipped guest must have been built from the rules in this tree. When this fails, run
+    /// `bash scripts/build-prover.sh --write-id` in WSL or on Linux.
+    #[test]
+    fn the_shipped_guest_was_built_from_these_rules() {
+        let wallet = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        assert_eq!(guest_sources(&wallet).unwrap(), image_id::GUEST_SOURCES, "the epoch guest is out of date: rebuild and pin it");
     }
 
     /// The pinned id must be the id of the guest binary shipped in `wallet/zk/guest-bin`, so a

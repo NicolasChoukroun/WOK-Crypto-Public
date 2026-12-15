@@ -7,9 +7,9 @@
 
 use crate::address::Address;
 use crate::amount::Amount;
-use crate::consensus::{self, COOLOFF_SECS};
+use crate::consensus::{self, COOLOFF_SECS, MAX_INPUTS};
 use crate::error::{Error, Result};
-use crate::keys::WalletKeys;
+use crate::keys::{IdentityKey, WalletKeys};
 use crate::state::{ChainState, OutPoint, Utxo};
 use crate::tx::{Action, FeeSource, Input, Output, Tx, TxKind};
 
@@ -73,12 +73,17 @@ fn pick_inputs(state: &ChainState, from: &Address, need: Amount, now_ms: u64) ->
     if sum < need.0 {
         return Err(Error::InsufficientInputs);
     }
+    if picked.len() > MAX_INPUTS {
+        return Err(Error::Invalid(format!(
+            "this amount is spread over more than {MAX_INPUTS} coins: send a smaller amount, or first send a part to yourself"
+        )));
+    }
     Ok(picked)
 }
 
 fn add_inputs(tx: &mut Tx, inputs: &[Utxo]) {
     for u in inputs {
-        tx.inputs.push(Input::new(u.outpoint.txid, u.outpoint.index, 0));
+        tx.inputs.push(Input::new(u.outpoint.txid, u.outpoint.index));
     }
 }
 
@@ -102,33 +107,55 @@ fn sign_ordinary(state: &ChainState, tx: &mut Tx, keys: &WalletKeys, from: &Addr
     }
 }
 
-/// Grow the fee until it covers the real size (up to three passes).
+/// Which signatures of the sender a transaction will carry. The fee depends on them.
+#[derive(Clone, Copy)]
+struct Signers {
+    spend: bool,
+    recovery: bool,
+}
+
+impl Signers {
+    fn ordinary(state: &ChainState, from: &Address, now_ms: u64) -> Self {
+        Signers { spend: true, recovery: needs_recovery(state, from, now_ms) }
+    }
+
+    const RECOVERY: Signers = Signers { spend: false, recovery: true };
+}
+
+/// The minimum fee of `tx` at the size it will have once signed.
+fn fee_at_size(tx: &Tx, fee_base: Amount, escrowed: bool, signers: Signers) -> Amount {
+    consensus::fee_for(fee_base, tx.signed_size(signers.spend, signers.recovery), escrowed)
+}
+
+/// Choose the inputs and the fee together: more inputs make the transaction larger, which can
+/// raise the fee, which can need another input.
+#[allow(clippy::too_many_arguments)]
 fn settle_fee(
     state: &ChainState,
     tx: &mut Tx,
+    keys: &WalletKeys,
     from: &Address,
     fee_base: Amount,
     extra_need: Amount,
     escrowed: bool,
+    signers: Signers,
     now_ms: u64,
 ) -> Result<()> {
-    let mut fee = consensus::fee_for(fee_base, 4_600, escrowed);
-    for _ in 0..4 {
-        let chosen = pick_inputs(state, from, Amount(extra_need.0 + fee.0), now_ms)?;
+    tx.set_sender(keys)?;
+    tx.inputs.clear();
+    let mut fee = fee_at_size(tx, fee_base, escrowed, signers);
+    loop {
+        let chosen = pick_inputs(state, from, extra_need.checked_add(fee)?, now_ms)?;
         tx.inputs.clear();
         add_inputs(tx, &chosen);
-        tx.pad_for_size();
-        tx.fee = fee;
-        let next = consensus::fee_for(fee_base, tx.size() + 2_420, escrowed);
+        let next = fee_at_size(tx, fee_base, escrowed, signers);
         if next <= fee {
             break;
         }
+        // Strictly growing, and bounded by the input limit above.
         fee = next;
     }
     tx.fee = fee;
-    for i in &mut tx.inputs {
-        i.spend_sig.clear();
-    }
     Ok(())
 }
 
@@ -210,7 +237,8 @@ fn build_transfer_inner(
     out.memo = memo;
     out.memo_kem = memo_kem;
     tx.outputs.push(out);
-    settle_fee(state, &mut tx, from, amount, amount, escrow, now_ms)?;
+    let signers = Signers::ordinary(state, from, now_ms);
+    settle_fee(state, &mut tx, keys, from, amount, amount, escrow, signers, now_ms)?;
     // Write the change explicitly. The chain would derive the same amount, but a transaction that
     // names its change is one a wallet can re-sign with a higher fee later (`bump_fee`); with the
     // change implicit there is nothing to take the difference from.
@@ -219,7 +247,7 @@ fn build_transfer_inner(
     if rest > 0 {
         tx.outputs.push(Output::immediate(*from, Amount(rest)));
         // The extra output grew the transaction; pay for its bytes out of the change.
-        let size_fee = consensus::fee_for(amount, tx.size() + 2_420, escrow);
+        let size_fee = fee_at_size(&tx, amount, escrow, signers);
         if size_fee > tx.fee {
             let diff = size_fee.0 - tx.fee.0;
             if diff >= rest {
@@ -256,10 +284,7 @@ pub fn bump_fee(
     }
     let mut tx = original.clone();
     tx.valid_until_height = height + 120;
-    tx.inputs.iter_mut().for_each(|i| {
-        i.spend_sig.clear();
-        i.recovery_sig = None;
-    });
+    tx.clear_signatures();
     let change = tx
         .outputs
         .iter_mut()
@@ -272,7 +297,7 @@ pub fn bump_fee(
     tx.fee = tx.fee.checked_add(extra)?;
     // A bumped tx must still pay at least the minimum for its new size and fee base.
     let paid: u64 = tx.outputs.iter().filter(|o| &o.address != from).map(|o| o.amount.0).sum();
-    let min = consensus::fee_for(Amount(paid), tx.size(), tx.escrowed());
+    let min = fee_at_size(&tx, Amount(paid), tx.escrowed(), Signers::ordinary(state, from, now_ms));
     if tx.fee < min {
         return Err(Error::FeeTooLow);
     }
@@ -292,6 +317,7 @@ pub fn build_reclaim(
 ) -> Result<Tx> {
     let mut tx = Tx::new(TxKind::Reclaim, state.network);
     tx.valid_until_height = height + 120;
+    tx.set_sender(keys)?;
     let mut total = 0u64;
     for op in escrow {
         let utxo = state.utxos.get(op).ok_or(Error::UtxoNotFound(0))?;
@@ -299,65 +325,57 @@ pub fn build_reclaim(
             return Err(Error::Invalid("this escrow was not sent by this address".into()));
         }
         total += utxo.output.amount.0;
-        tx.inputs.push(Input::new(op.txid, op.index, 0));
+        tx.inputs.push(Input::new(op.txid, op.index));
     }
     tx.outputs.push(Output::immediate(*from, Amount(total)));
-    tx.pad_for_size();
-    let fee = consensus::fee_for(Amount::ZERO, tx.size() + 2_420, false);
+    let fee = fee_at_size(&tx, Amount::ZERO, false, Signers::RECOVERY);
     if total <= fee.0 {
         return Err(Error::InsufficientInputs);
     }
     tx.fee = fee;
     tx.outputs[0].amount = Amount(total - fee.0);
-    for i in &mut tx.inputs {
-        i.spend_sig.clear();
-    }
-    tx.sign_recovery_all(keys)?;
+    tx.sign_recovery(keys)?;
     Ok(tx)
 }
 
-/// Move every spendable output of an address to a fresh one, signed with the recovery key alone.
-/// Escrowed outputs that have not unlocked stay where they are: they can still be reclaimed.
-pub fn build_rotate(
-    state: &ChainState,
-    keys: &WalletKeys,
-    from: &Address,
-    to: &Address,
-    height: u64,
-    now_ms: u64,
-) -> Result<Tx> {
-    let utxos = spendable(state, from, now_ms);
-    if utxos.is_empty() {
-        return Err(Error::InsufficientInputs);
-    }
+/// Move the spendable outputs of an address to a fresh one, signed with the recovery key alone.
+/// One transaction takes `MAX_INPUTS` of them, so an address with more gets several, the largest
+/// coins first. The old address is frozen from the first one on. Coins too small to pay for their
+/// own move stay behind, and so do escrowed outputs that have not unlocked (they can still be
+/// reclaimed).
+pub fn build_rotate(state: &ChainState, keys: &WalletKeys, from: &Address, to: &Address, height: u64, now_ms: u64) -> Result<Vec<Tx>> {
     if to == from {
         return Err(Error::Invalid("rotate to a fresh address".into()));
     }
-    let total: u64 = utxos.iter().map(|u| u.output.amount.0).sum();
-    let mut tx = Tx::new(TxKind::Rotate, state.network);
-    tx.valid_until_height = height + 120;
-    add_inputs(&mut tx, &utxos);
-    tx.outputs.push(Output::immediate(*to, Amount(total)));
-    tx.pad_for_size();
-    let fee = consensus::fee_for(Amount::ZERO, tx.size() + 2_420 * tx.inputs.len(), false);
-    if total <= fee.0 {
+    let mut out = Vec::new();
+    for utxos in spendable(state, from, now_ms).chunks(MAX_INPUTS) {
+        let total: u64 = utxos.iter().map(|u| u.output.amount.0).sum();
+        let mut tx = Tx::new(TxKind::Rotate, state.network);
+        tx.valid_until_height = height + 120;
+        tx.set_sender(keys)?;
+        add_inputs(&mut tx, utxos);
+        tx.outputs.push(Output::immediate(*to, Amount(total)));
+        let fee = fee_at_size(&tx, Amount::ZERO, false, Signers::RECOVERY);
+        if total <= fee.0 {
+            break;
+        }
+        tx.fee = fee;
+        tx.outputs[0].amount = Amount(total - fee.0);
+        tx.sign_recovery(keys)?;
+        out.push(tx);
+    }
+    if out.is_empty() {
         return Err(Error::InsufficientInputs);
     }
-    tx.fee = fee;
-    tx.outputs[0].amount = Amount(total - fee.0);
-    for i in &mut tx.inputs {
-        i.spend_sig.clear();
-    }
-    tx.sign_recovery_all(keys)?;
-    Ok(tx)
+    Ok(out)
 }
 
 fn policy_tx(state: &ChainState, keys: &WalletKeys, from: &Address, action: Action, height: u64, now_ms: u64) -> Result<Tx> {
     let mut tx = Tx::new(TxKind::Policy, state.network);
     tx.valid_until_height = height + 120;
     tx.action = Some(action);
-    settle_fee(state, &mut tx, from, Amount::ZERO, Amount::ZERO, false, now_ms)?;
-    tx.sign_recovery_all(keys)?;
+    settle_fee(state, &mut tx, keys, from, Amount::ZERO, Amount::ZERO, false, Signers::RECOVERY, now_ms)?;
+    tx.sign_recovery(keys)?;
     Ok(tx)
 }
 
@@ -371,6 +389,17 @@ pub fn build_untrust(state: &ChainState, keys: &WalletKeys, from: &Address, paye
 
 pub fn build_global_cap(state: &ChainState, keys: &WalletKeys, from: &Address, cap: Amount, height: u64, now_ms: u64) -> Result<Tx> {
     policy_tx(state, keys, from, Action::SetGlobalCap { amount: cap }, height, now_ms)
+}
+
+/// Admit a validator key while the chain has a registrar, or take the admission back. `keys` are
+/// the registrar's, recovery key included.
+pub fn build_admit(state: &ChainState, keys: &WalletKeys, from: &Address, validator: [u8; 32], on: bool, height: u64, now_ms: u64) -> Result<Tx> {
+    policy_tx(state, keys, from, Action::Admit { validator, on }, height, now_ms)
+}
+
+/// End the admission phase for good. Only the registrar can.
+pub fn build_open_registration(state: &ChainState, keys: &WalletKeys, from: &Address, height: u64, now_ms: u64) -> Result<Tx> {
+    policy_tx(state, keys, from, Action::OpenRegistration, height, now_ms)
 }
 
 /// Trust one of your own addresses with no cool-off. `own_keys` must hold the *recovery* key of
@@ -391,12 +420,9 @@ pub fn build_trust_self(
         tx.keys.push(keys.public());
         tx.ensure_key(own_keys)?
     };
-    tx.action = Some(Action::TrustSelf { address: *own, key_ref: own_ref, sig: vec![0u8; 2420] });
-    settle_fee(state, &mut tx, from, Amount::ZERO, Amount::ZERO, false, now_ms)?;
-    if let Some(Action::TrustSelf { sig, .. }) = &mut tx.action {
-        sig.clear();
-    }
-    tx.sign_recovery_all(keys)?;
+    tx.action = Some(Action::TrustSelf { address: *own, key_ref: own_ref, sig: Vec::new() });
+    settle_fee(state, &mut tx, keys, from, Amount::ZERO, Amount::ZERO, false, Signers::RECOVERY, now_ms)?;
+    tx.sign_recovery(keys)?;
     tx.sign_action(own_keys)?;
     Ok(tx)
 }
@@ -406,20 +432,18 @@ pub fn build_trust_self(
 pub fn build_freeze_presigned(network: u8, keys: &WalletKeys, address: &Address) -> Result<Tx> {
     let mut tx = Tx::new(TxKind::Policy, network);
     let key_ref = tx.ensure_key(keys)?;
-    tx.action = Some(Action::Freeze { address: *address, key_ref, sig: vec![0u8; 2420] });
+    tx.action = Some(Action::Freeze { address: *address, key_ref, sig: Vec::new() });
     tx.fee_source = FeeSource::Reserve;
-    let size = tx.size();
-    tx.fee = consensus::fee_for(Amount::ZERO, size, false);
-    if let Some(Action::Freeze { sig, .. }) = &mut tx.action {
-        sig.clear();
-    }
+    tx.fee = fee_at_size(&tx, Amount::ZERO, false, Signers { spend: false, recovery: false });
     tx.sign_action(keys)?;
     Ok(tx)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn delegate_tx(
     state: &ChainState,
     keys: &WalletKeys,
+    identity: Option<&IdentityKey>,
     from: &Address,
     action: Action,
     stake: Amount,
@@ -429,14 +453,14 @@ fn delegate_tx(
     let mut tx = Tx::new(TxKind::Delegate, state.network);
     tx.valid_until_height = height + 120;
     tx.action = Some(action);
-    settle_fee(state, &mut tx, from, stake, stake, false, now_ms)?;
+    let signers = Signers::ordinary(state, from, now_ms);
+    settle_fee(state, &mut tx, keys, from, stake, stake, false, signers, now_ms)?;
     // Return everything above stake + fee as explicit change, so exactly `stake` is bonded.
     let inputs = input_sum(state, &tx);
     let change = inputs.saturating_sub(stake.0 + tx.fee.0);
     if change > 0 {
         tx.outputs.push(Output::immediate(*from, Amount(change)));
-        let size = tx.size() + 2_420;
-        let fee = consensus::fee_for(stake, size, false);
+        let fee = fee_at_size(&tx, stake, false, signers);
         if fee > tx.fee {
             let extra = fee.0 - tx.fee.0;
             if change <= extra {
@@ -446,6 +470,9 @@ fn delegate_tx(
             tx.outputs[0].amount = Amount(change - extra);
         }
     }
+    if let Some(identity) = identity {
+        tx.sign_register(identity)?;
+    }
     sign_ordinary(state, &mut tx, keys, from, now_ms)?;
     Ok(tx)
 }
@@ -454,15 +481,17 @@ pub fn build_stake(state: &ChainState, keys: &WalletKeys, from: &Address, valida
     if amount == Amount::ZERO {
         return Err(Error::Invalid("amount must be positive".into()));
     }
-    delegate_tx(state, keys, from, Action::Stake { validator }, amount, height, now_ms)
+    delegate_tx(state, keys, None, from, Action::Stake { validator }, amount, height, now_ms)
 }
 
-/// Register this node's identity as a validator with `bond` of self-stake.
+/// Register `identity` as a validator with `bond` of self-stake. The validator key signs too, which
+/// proves the operator holds it.
+#[allow(clippy::too_many_arguments)]
 pub fn build_register(
     state: &ChainState,
     keys: &WalletKeys,
     from: &Address,
-    validator_pubkey: Vec<u8>,
+    identity: &IdentityKey,
     reward: Address,
     bond: Amount,
     height: u64,
@@ -471,7 +500,8 @@ pub fn build_register(
     if bond < consensus::MIN_VALIDATOR_BOND {
         return Err(Error::Invalid(format!("a validator needs at least {}", consensus::MIN_VALIDATOR_BOND)));
     }
-    delegate_tx(state, keys, from, Action::Register { pubkey: validator_pubkey, reward }, bond, height, now_ms)
+    let action = Action::Register { pubkey: identity.public_bytes(), reward, sig: Vec::new() };
+    delegate_tx(state, keys, Some(identity), from, action, bond, height, now_ms)
 }
 
 pub fn build_unstake(state: &ChainState, keys: &WalletKeys, from: &Address, validator: [u8; 32], height: u64, now_ms: u64) -> Result<Tx> {
@@ -490,17 +520,15 @@ fn staking_tx(
     height: u64,
     now_ms: u64,
 ) -> Result<Tx> {
-    let liquid = spendable_total(state, from, now_ms);
-    // A 1.3 wallet writes protocol 5 transactions, which the mempool accepts before the fork
-    // block; the fork block is the first one that applies them. With liquid WOK the ordinary
-    // form pays the fee; with none the stake-paid form is the only way out.
-    if liquid >= consensus::fee_for(Amount::ZERO, 12_000, false) {
-        return delegate_tx(state, keys, from, action, Amount::ZERO, height, now_ms);
+    match delegate_tx(state, keys, None, from, action.clone(), Amount::ZERO, height, now_ms) {
+        Err(Error::InsufficientInputs) => build_from_stake(state, keys, from, action, fee_from, height, now_ms),
+        other => other,
     }
-    build_from_stake(state, keys, from, action, fee_from, height, now_ms)
 }
 
-/// The stake-paid form of a staking action. `fee_from` defaults to the largest delegation.
+/// The stake-paid form of a staking action. `fee_from` defaults to the largest delegation that can
+/// give up the fee. An operator bonded at exactly the minimum has none; turning restaking off is
+/// then paid by the fee reserve, and everything else waits for the rewards that brings.
 pub fn build_from_stake(
     state: &ChainState,
     keys: &WalletKeys,
@@ -511,50 +539,38 @@ pub fn build_from_stake(
     now_ms: u64,
 ) -> Result<Tx> {
     let rec = state.stakes.get(from).ok_or(Error::InsufficientInputs)?;
-    let fee_from = match fee_from {
-        Some(v) => v,
-        None => {
-            // Largest delegation first, but never one whose fee would leave an operator's own
-            // self-bond just below the minimum: prefer another delegation when one exists.
-            let est = consensus::fee_for(Amount::ZERO, 12_000, false).0;
-            let mut candidates: Vec<([u8; 32], u64)> = rec.delegations.iter().map(|(v, a)| (*v, a.0)).collect();
-            candidates.sort_by(|a, b| b.1.cmp(&a.1));
-            let pick = candidates.iter().find(|(v, amt)| {
-                if *amt <= est {
-                    return false;
-                }
-                match state.validators.get(v) {
-                    Some(val) if val.operator == *from => {
-                        let left = val.self_bond.0.saturating_sub(est);
-                        !(left > 0 && left < consensus::MIN_VALIDATOR_BOND.0)
-                    }
-                    _ => true,
-                }
-            });
-            match pick {
-                Some((v, _)) => *v,
-                None => *candidates.first().map(|(v, _)| v).ok_or(Error::InsufficientInputs)?,
-            }
-        }
-    };
-    let with_recovery = needs_recovery(state, from, now_ms);
-    if with_recovery && !keys.has_recovery() {
+    let signers = Signers::ordinary(state, from, now_ms);
+    if signers.recovery && !keys.has_recovery() {
         return Err(Error::KeyFrozen);
     }
     let mut tx = Tx::new(TxKind::Delegate, state.network);
     tx.valid_until_height = height + 120;
-    let key_ref = tx.ensure_key(keys)?;
-    // Placeholder signatures of the real size, so the fee is computed on the final size.
-    tx.action = Some(Action::FromStake {
-        address: *from,
-        key_ref,
-        sig: vec![0u8; 2_420],
-        recovery_sig: if with_recovery { Some(vec![0u8; 2_420]) } else { None },
-        fee_from,
-        action: Box::new(action),
-    });
-    tx.fee = consensus::fee_for(Amount::ZERO, tx.size() + 16, false);
-    tx.sign_from_stake(keys, with_recovery)?;
+    tx.set_sender(keys)?;
+    let turning_off = matches!(action, Action::SetCompound { on: false });
+    tx.action =
+        Some(Action::FromStake { address: *from, nonce: rec.nonce, fee_from: [0; 32], action: Box::new(action) });
+    tx.fee = fee_at_size(&tx, Amount::ZERO, false, signers);
+    let source = match fee_from {
+        Some(v) => v,
+        None => {
+            let mut held: Vec<([u8; 32], u64)> = rec.delegations.iter().map(|(v, a)| (*v, a.0)).collect();
+            held.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+            let largest = held.first().ok_or(Error::InsufficientInputs)?.0;
+            match held.iter().find(|(v, _)| state.stake_can_pay(from, v, tx.fee)) {
+                Some((v, _)) => *v,
+                None => {
+                    if turning_off {
+                        tx.fee_source = FeeSource::Reserve;
+                    }
+                    largest
+                }
+            }
+        }
+    };
+    if let Some(Action::FromStake { fee_from, .. }) = &mut tx.action {
+        *fee_from = source;
+    }
+    sign_ordinary(state, &mut tx, keys, from, now_ms)?;
     Ok(tx)
 }
 

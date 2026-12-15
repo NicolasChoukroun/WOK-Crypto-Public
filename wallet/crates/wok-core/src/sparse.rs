@@ -14,6 +14,8 @@
 //! Agreement between nodes is the whole point, so the tests compare this tree against an
 //! independent rebuild-from-scratch reference and require identical roots after every operation.
 
+use std::collections::BTreeMap;
+
 use crate::hash::Hash32;
 use crate::state_hash::leaf;
 
@@ -125,87 +127,109 @@ impl SparseTree {
 
     /// Append or replace the leaf at `key`. Returns true when a new key was added.
     pub fn insert(&mut self, key: [u8; 32], value: Hash32) -> bool {
-        let (node, replaced) = insert_at(std::mem::replace(&mut self.root, Node::Empty), key, value, 0);
-        self.root = node;
-        if replaced.is_none() {
-            self.len += 1;
-            true
-        } else {
-            false
-        }
+        let before = self.len;
+        self.apply_sorted(&[(key, Some(value))]);
+        self.len > before
     }
 
     /// Remove the leaf at `key`. Returns true when it existed.
     pub fn remove(&mut self, key: &[u8; 32]) -> bool {
-        let (node, removed) = remove_at(std::mem::replace(&mut self.root, Node::Empty), key, 0);
-        self.root = node;
-        if removed {
-            self.len -= 1;
-        }
-        removed
+        let before = self.len;
+        self.apply_sorted(&[(*key, None)]);
+        self.len < before
+    }
+
+    /// Apply many changes at once: `Some` sets a leaf, `None` removes it. The tree is the one the
+    /// same changes would give one at a time, but every branch they share is hashed once.
+    pub fn apply(&mut self, changes: BTreeMap<[u8; 32], Option<Hash32>>) {
+        let sorted: Vec<Change> = changes.into_iter().collect();
+        self.apply_sorted(&sorted);
+    }
+
+    fn apply_sorted(&mut self, changes: &[Change]) {
+        let root = std::mem::replace(&mut self.root, Node::Empty);
+        self.root = update(root, changes, 0, &mut self.len);
     }
 
     /// Build from pairs; a later pair with the same key wins, as `insert` would.
     pub fn from_pairs(pairs: impl IntoIterator<Item = ([u8; 32], Hash32)>) -> Self {
         let mut t = SparseTree::new();
-        for (k, v) in pairs {
-            t.insert(k, v);
-        }
+        t.apply(pairs.into_iter().map(|(k, v)| (k, Some(v))).collect());
         t
     }
 }
 
-/// Insert, returning the new node and the value it replaced (`None` when the key was new).
-fn insert_at(node: Node, key: [u8; 32], value: Hash32, at: u16) -> (Node, Option<Hash32>) {
+/// One change: the key, and its new value or `None` to remove it.
+type Change = ([u8; 32], Option<Hash32>);
+
+/// Where `changes`, sorted and equal on every bit before `d`, pass from bit 0 to bit 1 at `d`.
+fn split(changes: &[Change], d: u16) -> (&[Change], &[Change]) {
+    changes.split_at(changes.partition_point(|(k, _)| bit(k, d) == 0))
+}
+
+/// A new subtree from sorted changes: removals have nothing to remove. All keys agree on every bit
+/// before `at`. Adds the number of leaves to `len`.
+fn build(changes: &[Change], at: u16, len: &mut usize) -> Node {
+    match changes {
+        [] => Node::Empty,
+        [(_, None)] => Node::Empty,
+        [(key, Some(value))] => {
+            *len += 1;
+            Node::leaf(*key, *value)
+        }
+        [(first, _), .., (last, _)] => {
+            let d = first_diff(first, last, at);
+            let (l, r) = split(changes, d);
+            let left = build(l, d + 1, len);
+            let right = build(r, d + 1, len);
+            join(d, left, right)
+        }
+    }
+}
+
+/// The subtree after `changes` (sorted by key, no key twice, all agreeing with the subtree on every
+/// bit before `at`). Keeps `len`, the number of leaves in the tree.
+fn update(node: Node, changes: &[Change], at: u16, len: &mut usize) -> Node {
+    let (Some((first, _)), Some((last, _))) = (changes.first(), changes.last()) else {
+        return node;
+    };
     match node {
-        Node::Empty => (Node::leaf(key, value), None),
-        Node::Leaf { key: k, value: v, .. } => {
-            if k == key {
-                (Node::leaf(key, value), Some(v))
-            } else {
-                let d = first_diff(&k, &key, at);
-                let (l, r) = if bit(&k, d) == 0 {
-                    (Node::leaf(k, v), Node::leaf(key, value))
-                } else {
-                    (Node::leaf(key, value), Node::leaf(k, v))
-                };
-                (Node::branch(d, l, r), None)
+        Node::Empty => build(changes, at, len),
+        Node::Leaf { key, value, hash } => {
+            let mut all = changes.to_vec();
+            match all.binary_search_by(|(k, _)| k.cmp(&key)) {
+                // The same value again: the leaf, and its hash, stay.
+                Ok(_) if all.len() == 1 && all[0].1 == Some(value) => return Node::Leaf { key, value, hash },
+                Ok(_) => {}
+                Err(place) => all.insert(place, (key, Some(value))),
             }
+            *len -= 1;
+            build(&all, at, len)
         }
         Node::Branch { depth, left, right, hash } => {
-            if at == depth {
-                if bit(&key, depth) == 0 {
-                    let (l, replaced) = insert_at(*left, key, value, depth + 1);
-                    (Node::branch(depth, l, *right), replaced)
+            // The first bit, no deeper than this branch, where a change leaves the prefix its leaves
+            // share. The changes are sorted, so the first or the last one leaves it first.
+            let inside = left.any_key();
+            let d = first_diff(&inside, first, at).min(first_diff(&inside, last, at));
+            if d < depth {
+                let (l, r) = split(changes, d);
+                let this = Node::Branch { depth, left, right, hash };
+                return if bit(&inside, d) == 0 {
+                    let left = update(this, l, d + 1, len);
+                    join(d, left, build(r, d + 1, len))
                 } else {
-                    let (r, replaced) = insert_at(*right, key, value, depth + 1);
-                    (Node::branch(depth, *left, r), replaced)
-                }
-            } else if at < depth {
-                // The walk is above this branch. The key either diverges from the subtree's shared
-                // prefix before the branch (a new parent goes in), or it agrees with it and belongs
-                // somewhere inside: descending is then correct.
-                let existing = Node::Branch { depth, left: left.clone(), right: right.clone(), hash };
-                let d = first_diff(&existing.any_key(), &key, at);
-                if d < depth {
-                    let (l, r) = if bit(&key, d) == 0 {
-                        (Node::leaf(key, value), existing)
-                    } else {
-                        (existing, Node::leaf(key, value))
-                    };
-                    (Node::branch(d, l, r), None)
-                } else if bit(&key, depth) == 0 {
-                    let (l, replaced) = insert_at(*left, key, value, depth + 1);
-                    (Node::branch(depth, l, *right), replaced)
-                } else {
-                    let (r, replaced) = insert_at(*right, key, value, depth + 1);
-                    (Node::branch(depth, *left, r), replaced)
-                }
-            } else {
-                // at > depth cannot happen: the walk descends one bit at a time from the root.
-                debug_assert!(false, "sparse tree walk passed a branch");
-                (Node::Empty, None)
+                    let left = build(l, d + 1, len);
+                    join(d, left, update(this, r, d + 1, len))
+                };
             }
+            let (l, r) = split(changes, depth);
+            let before = (left.hash(), right.hash());
+            let left = update(*left, l, depth + 1, len);
+            let right = update(*right, r, depth + 1, len);
+            if (left.hash(), right.hash()) == before {
+                return Node::Branch { depth, left: Box::new(left), right: Box::new(right), hash };
+            }
+            join(depth, left, right)
         }
     }
 }
@@ -218,50 +242,6 @@ fn join(depth: u16, left: Node, right: Node) -> Node {
         (true, false) => right,
         (false, true) => left,
         (false, false) => Node::branch(depth, left, right),
-    }
-}
-
-fn remove_at(node: Node, key: &[u8; 32], at: u16) -> (Node, bool) {
-    match node {
-        Node::Empty => (Node::Empty, false),
-        Node::Leaf { key: k, value, .. } => {
-            if &k == key {
-                (Node::Empty, true)
-            } else {
-                (Node::leaf(k, value), false)
-            }
-        }
-        Node::Branch { depth, left, right, .. } => {
-            if at == depth {
-                let (l, r, removed) = if bit(key, depth) == 0 {
-                    let (l, ok) = remove_at(*left, key, depth + 1);
-                    (l, *right, ok)
-                } else {
-                    let (r, ok) = remove_at(*right, key, depth + 1);
-                    (*left, r, ok)
-                };
-                if !removed {
-                    return (Node::branch(depth, l, r), false);
-                }
-                (join(depth, l, r), true)
-            } else if at < depth {
-                // Above this branch the key either diverges (it is not here) or agrees with the
-                // subtree's prefix, in which case it may still be inside: descend.
-                let node = Node::Branch { depth, left: left.clone(), right: right.clone(), hash: branch_hash(depth, &left.hash(), &right.hash()) };
-                if first_diff(&node.any_key(), key, at) < depth {
-                    return (node, false);
-                }
-                if bit(key, depth) == 0 {
-                    let (l, ok) = remove_at(*left, key, depth + 1);
-                    (if ok { join(depth, l, *right) } else { Node::branch(depth, l, *right) }, ok)
-                } else {
-                    let (r, ok) = remove_at(*right, key, depth + 1);
-                    (if ok { join(depth, *left, r) } else { Node::branch(depth, *left, r) }, ok)
-                }
-            } else {
-                (Node::Empty, false)
-            }
-        }
     }
 }
 
@@ -365,6 +345,53 @@ mod tests {
                 let pairs: Vec<_> = model.iter().map(|(k, v)| (*k, *v)).collect();
                 assert_eq!(t.root(), reference_root(&pairs), "diverged at step {step}");
                 assert_eq!(t.len(), model.len());
+            }
+        }
+    }
+
+    /// Many changes at once give the tree that the same changes give one by one, with the same
+    /// length, for batches of every size, over keys that collide often and share long prefixes.
+    #[test]
+    fn a_batch_equals_the_same_changes_one_by_one() {
+        let mut x: u64 = 0x9876_5432;
+        let mut next = || {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            x >> 20
+        };
+        let spread = |n: u64| {
+            if n % 2 == 0 {
+                return key(n);
+            }
+            // a neighbour that differs only in the last bits
+            let mut k = key(n / 16);
+            k[31] = (n % 16) as u8;
+            k
+        };
+        for round in 0..300u64 {
+            let mut model: BTreeMap<[u8; 32], Hash32> = Default::default();
+            let mut batched = SparseTree::new();
+            for _ in 0..6 {
+                let mut one_by_one = batched.clone();
+                let mut batch = BTreeMap::new();
+                for _ in 0..next() % (1 + round % 40) {
+                    let k = spread(next() % 120);
+                    let v = if next() % 3 == 0 { None } else { Some(value(next() % 50)) };
+                    batch.insert(k, v);
+                }
+                for (k, v) in &batch {
+                    match v {
+                        Some(v) => {
+                            assert_eq!(one_by_one.insert(*k, *v), model.insert(*k, *v).is_none());
+                        }
+                        None => assert_eq!(one_by_one.remove(k), model.remove(k).is_some()),
+                    }
+                }
+                batched.apply(batch);
+                let pairs: Vec<_> = model.iter().map(|(k, v)| (*k, *v)).collect();
+                assert_eq!(batched.root(), reference_root(&pairs));
+                assert_eq!(one_by_one.root(), batched.root());
+                assert_eq!((batched.len(), one_by_one.len()), (model.len(), model.len()));
+                assert_eq!(SparseTree::from_pairs(pairs).root(), batched.root());
             }
         }
     }

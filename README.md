@@ -32,8 +32,9 @@ you choose, validates the chain and earns fees.
 - **Rules in consensus, not in the app.** Daily caps, a 48-hour cool-off on new payees, one-hour
   escrow and a separate recovery key are enforced by every node. Someone who steals your computer
   still cannot raise your limits or rotate your keys.
-- **Two-phase BFT.** An epoch committee is drawn by stake, with a 15 % weight cap per validator.
-  Each block needs prevotes, then precommits, and equivocation costs half the stake.
+- **Two-phase BFT, votes by stake.** Every eligible validator sits on the committee, up to 64. A
+  block needs prevotes, then precommits, each worth more than two thirds of the committee's stake.
+  Fees are capped at 15 % of eligible stake per validator, and equivocation costs half the stake.
 
 ## Screenshots
 
@@ -60,6 +61,8 @@ wallet/             the Rust workspace and the desktop interface
   node/               wok-node, the headless validator
   src-tauri/          the desktop shell (Tauri 2)
   src/                the interface (TypeScript, no framework)
+  genesis/            the main network compiled into every program (empty until the launch)
+  zk/                 the epoch prover and its RISC Zero guest
   docs/               protocol, node deployment, epoch proof
 Website/            https://wok.nikkoid.com
 Documents/          white paper, tokenomics, release model
@@ -67,8 +70,9 @@ Documents/          white paper, tokenomics, release model
 
 ## Download
 
-Installers for Windows, macOS and Linux, plus the headless `wok-node`, are published on
-**[wok.nikkoid.com](https://wok.nikkoid.com/)** with SHA-256 checksums.
+Installers and the headless `wok-node` are published on
+**[wok.nikkoid.com](https://wok.nikkoid.com/)** with SHA-256 checksums. The site lists the platforms
+available for the current version.
 
 ## Build from source
 
@@ -87,8 +91,12 @@ On Linux, the desktop shell also needs the GTK and WebKit headers
 
 ## Status
 
-WOK runs on a test network. **The code has had an AI-assisted review (Claude and DeepSeek), but no
-independent security audit and no legal review yet**, and both are needed before a mainnet. Amounts are public in this version, and a memo is public unless sealed to the payee's payment code; privacy is not claimed. See [Known limits](wallet/README.md#known-limits-of-130) for the full list.
+**The main network has not launched.** Until it does, a release opens a waiting room: you can create a
+wallet and see its addresses, and there is no chain and no balance. Developers can run a test network
+([node deployment](wallet/docs/NODE-DEPLOYMENT.md)). At launch the founder allocation, staked from
+genesis, holds most of the votes, and a registrar admits validators until 21 are eligible; both are
+published by every node. **The code has had an AI-assisted review (Claude and DeepSeek), but no
+independent security audit and no legal review yet**, and both are needed before a mainnet. Amounts are public in this version, and a memo is public unless sealed to the payee's payment code; privacy is not claimed. See [Known limits](wallet/README.md#known-limits) for the full list.
 
 ## License
 

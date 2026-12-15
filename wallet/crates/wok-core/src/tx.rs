@@ -15,8 +15,10 @@ pub enum TxKind {
     /// Return an escrowed output to its sender before it unlocks. Signed with the recovery key,
     /// and freezes the key it protects.
     Reclaim = 1,
-    /// Move every output of an address to a fresh address. Signed with the recovery key alone:
-    /// this is the path back after a compromise.
+    /// Move outputs of an address to a fresh address and freeze the old one. Signed with the
+    /// recovery key alone: this is the path back after a compromise. An address with more than
+    /// `MAX_INPUTS` outputs is emptied by several rotations; the frozen key cannot spend what is
+    /// still waiting.
     Rotate = 2,
     /// Stake or unstake. Signed with the spend key.
     Delegate = 3,
@@ -131,15 +133,11 @@ impl Output {
 pub struct Input {
     pub prev_tx: Hash32,
     pub index: u32,
-    /// Index into `Tx::keys`.
-    pub key_ref: u8,
-    pub spend_sig: SignatureBytes,
-    pub recovery_sig: Option<SignatureBytes>,
 }
 
 impl Input {
-    pub fn new(prev_tx: Hash32, index: u32, key_ref: u8) -> Self {
-        Input { prev_tx, index, key_ref, spend_sig: Vec::new(), recovery_sig: None }
+    pub fn new(prev_tx: Hash32, index: u32) -> Self {
+        Input { prev_tx, index }
     }
 }
 
@@ -161,8 +159,11 @@ pub enum Action {
     /// may have no inputs; its fee is then paid by the protocol reserve.
     Freeze { address: Address, key_ref: u8, sig: Vec<u8> },
     /// Register a validator. The transaction's staked value (inputs − change − fee) is the
-    /// operator's self-bond and must be at least `MIN_VALIDATOR_BOND`.
-    Register { pubkey: Vec<u8>, reward: Address },
+    /// operator's self-bond and must be at least `MIN_VALIDATOR_BOND`. `sig` is the validator
+    /// key's own signature over this transaction: without it anyone could register somebody
+    /// else's public key and own its record. While the chain has a registrar, the validator must
+    /// have been admitted first (`Admit`).
+    Register { pubkey: Vec<u8>, reward: Address, sig: Vec<u8> },
     /// Unstake part of a delegation. The amount enters the 30-day unbonding like a full unstake.
     UnstakePart { validator: [u8; 32], amount: Amount },
     /// Opt in or out of restaking: when on, every fee reward paid to this address (committee
@@ -184,20 +185,20 @@ pub enum Action {
     EpochProof { claim: crate::epoch_proof::EpochClaim, receipt: Vec<u8> },
     /// A staking action paid from stake, for an address whose coins are all bonded: without it,
     /// an address with nothing liquid could never unstake or turn restaking off. A `Delegate`
-    /// with no inputs and no outputs; `keys[key_ref]` must hash to `address`, `sig` is that
-    /// address's spend signature over the transaction id, and `recovery_sig` its recovery
-    /// signature when the address is frozen or inside a policy cool-off. `action` is `Unstake`,
+    /// with no inputs and no outputs, signed by `address` like any spend. `action` is `Unstake`,
     /// `UnstakePart`, `SetCompound` or `ProverOptIn`. The fee comes out of the delegation to
-    /// `fee_from` (for an unstake, out of the amount unstaked). Refused when the address holds
-    /// enough liquid coin to pay the fee the ordinary way.
-    FromStake {
-        address: Address,
-        key_ref: u8,
-        sig: Vec<u8>,
-        recovery_sig: Option<Vec<u8>>,
-        fee_from: [u8; 32],
-        action: Box<Action>,
-    },
+    /// `fee_from` (for an unstake, out of the amount unstaked).
+    ///
+    /// It spends no output, so nothing else would stop it from being sent twice: `nonce` must
+    /// equal the address's counter (`Stake::nonce`), which every such action raises by one.
+    FromStake { address: Address, nonce: u64, fee_from: [u8; 32], action: Box<Action> },
+    /// Let a validator key register (or take the permission back before it has). Only the chain's
+    /// registrar (`GenesisSpec::registrar`) may send it, in a `Policy` transaction.
+    Admit { validator: [u8; 32], on: bool },
+    /// End the admission phase for good: from then on anyone may register a validator. Only the
+    /// registrar may send it, and it cannot be undone. It also happens by itself once
+    /// `OPEN_REGISTRATION_AT` validators are eligible.
+    OpenRegistration,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -207,6 +208,8 @@ pub struct Tx {
     /// The network the transaction is valid on. Signed, so a testnet transaction can never be
     /// replayed against the main network.
     pub network: u8,
+    /// `keys[0]` is the sender's key bundle: every input belongs to its address. A second bundle
+    /// appears only when an action proves ownership of another address.
     pub keys: Vec<PublicKeyBundle>,
     pub inputs: Vec<Input>,
     pub outputs: Vec<Output>,
@@ -215,9 +218,13 @@ pub struct Tx {
     #[serde(default)]
     pub fee_source: FeeSource,
     pub valid_until_height: u64,
-    /// Anti-spam stamp. Not mining: WOK has no proof of work.
-    pub pow_stamp: Option<[u8; 8]>,
     pub action: Option<Action>,
+    /// The sender's spend signature over the transaction id. One signature covers every input:
+    /// they all belong to one address. Empty where the recovery key alone signs.
+    pub spend_sig: SignatureBytes,
+    /// The sender's recovery signature: for a reclaim, a rotation and a policy change, and beside
+    /// the spend signature when the address is frozen or inside a policy cool-off.
+    pub recovery_sig: Option<SignatureBytes>,
 }
 
 impl Tx {
@@ -232,8 +239,9 @@ impl Tx {
             fee: Amount::ZERO,
             fee_source: FeeSource::Liquid,
             valid_until_height: 0,
-            pow_stamp: None,
             action: None,
+            spend_sig: Vec::new(),
+            recovery_sig: None,
         }
     }
 
@@ -241,22 +249,21 @@ impl Tx {
     /// transaction hash never depends on its own signatures.
     pub fn unsigned(&self) -> Tx {
         let mut copy = self.clone();
-        for input in &mut copy.inputs {
-            input.spend_sig.clear();
-            input.recovery_sig = None;
-        }
-        // Signatures that live inside an action are cleared too, so they can sign the txid.
-        match &mut copy.action {
-            Some(Action::TrustSelf { sig, .. }) | Some(Action::Freeze { sig, .. }) | Some(Action::Heartbeat { sig, .. }) => {
-                sig.clear()
-            }
-            Some(Action::FromStake { sig, recovery_sig, .. }) => {
-                sig.clear();
-                *recovery_sig = None;
-            }
+        copy.clear_signatures();
+        copy
+    }
+
+    /// Drop every signature, those inside an action included, so they can sign the txid.
+    pub fn clear_signatures(&mut self) {
+        self.spend_sig.clear();
+        self.recovery_sig = None;
+        match &mut self.action {
+            Some(Action::TrustSelf { sig, .. })
+            | Some(Action::Freeze { sig, .. })
+            | Some(Action::Heartbeat { sig, .. })
+            | Some(Action::Register { sig, .. }) => sig.clear(),
             _ => {}
         }
-        copy
     }
 
     pub fn signing_bytes(&self) -> Vec<u8> {
@@ -265,6 +272,14 @@ impl Tx {
 
     pub fn txid(&self) -> Hash32 {
         Hash32::tagged(b"wok/tx/v1", &[&self.signing_bytes()])
+    }
+
+    /// Digest of the whole transaction, signatures included. The transaction id leaves them out
+    /// (so it can be signed), but a block has to commit to them: otherwise a relay could swap a
+    /// signature for garbage without changing the block's hash, and make honest validators refuse
+    /// a good block.
+    pub fn full_hash(&self) -> Hash32 {
+        Hash32::tagged(b"wok/tx-full/v1", &[&bincode::serialize(self).expect("transaction is serialisable")])
     }
 
     pub fn size(&self) -> usize {
@@ -287,67 +302,52 @@ impl Tx {
         }
     }
 
-    /// Point every input at `key_ref` before signing. Must happen before the txid is computed.
-    fn set_key_ref(&mut self, key_ref: u8) {
-        for input in &mut self.inputs {
-            input.key_ref = key_ref;
+    /// Make `keys` the sender: its bundle must be `keys[0]`. Call before computing the txid.
+    pub fn set_sender(&mut self, keys: &crate::keys::WalletKeys) -> Result<()> {
+        match self.ensure_key(keys)? {
+            0 => Ok(()),
+            _ => Err(Error::Invalid("the sender's key must be the first key of the transaction".into())),
         }
     }
 
-    /// Sign every input with the spend key of this address.
+    /// Sign with the sender's spend key. One signature covers every input.
     pub fn sign_spend(&mut self, keys: &crate::keys::WalletKeys) -> Result<()> {
-        let key_ref = self.ensure_key(keys)?;
-        self.set_key_ref(key_ref);
-        // The digest covers every input, so it is computed once and then written into each input.
-        let digest = self.txid();
-        let msg = signing_message(&digest);
-        let sig = keys.sign_spend(CTX_TX, &msg)?;
-        for input in &mut self.inputs {
-            input.spend_sig = sig.clone();
-        }
+        self.set_sender(keys)?;
+        let msg = signing_message(&self.txid());
+        self.spend_sig = keys.sign_spend(CTX_TX, &msg)?;
+        self.recovery_sig = None;
         Ok(())
     }
 
-    pub fn sign_recovery_all(&mut self, keys: &crate::keys::WalletKeys) -> Result<()> {
-        let key_ref = self.ensure_key(keys)?;
-        self.set_key_ref(key_ref);
-        let digest = self.txid();
-        let msg = signing_message(&digest);
-        let sig = keys.sign_recovery(CTX_TX, &msg)?;
-        for input in &mut self.inputs {
-            input.recovery_sig = Some(sig.clone());
-        }
+    /// Sign with the sender's recovery key alone (a reclaim, a rotation, a policy change).
+    pub fn sign_recovery(&mut self, keys: &crate::keys::WalletKeys) -> Result<()> {
+        self.set_sender(keys)?;
+        let msg = signing_message(&self.txid());
+        self.spend_sig.clear();
+        self.recovery_sig = Some(keys.sign_recovery(CTX_TX, &msg)?);
         Ok(())
     }
 
-    /// Spend signature plus recovery co-signature on every input: what a frozen key, or a spend
-    /// inside a policy cool-off, requires.
+    /// Spend signature plus recovery co-signature: what a frozen key, or a spend inside a policy
+    /// cool-off, requires.
     pub fn sign_both(&mut self, keys: &crate::keys::WalletKeys) -> Result<()> {
-        let key_ref = self.ensure_key(keys)?;
-        self.set_key_ref(key_ref);
+        self.set_sender(keys)?;
         let msg = signing_message(&self.txid());
-        let spend = keys.sign_spend(CTX_TX, &msg)?;
-        let recovery = keys.sign_recovery(CTX_TX, &msg)?;
-        for input in &mut self.inputs {
-            input.spend_sig = spend.clone();
-            input.recovery_sig = Some(recovery.clone());
-        }
+        self.spend_sig = keys.sign_spend(CTX_TX, &msg)?;
+        self.recovery_sig = Some(keys.sign_recovery(CTX_TX, &msg)?);
         Ok(())
     }
 
-    /// Sign a `FromStake` action with `keys`' spend key, and with its recovery key too when
-    /// `with_recovery` (a frozen address, or one inside a policy cool-off).
-    pub fn sign_from_stake(&mut self, keys: &crate::keys::WalletKeys, with_recovery: bool) -> Result<()> {
+    /// Fill a `Register` action's signature with the validator's own key. Like every signature it
+    /// covers the transaction id, so the sender's bundle must already be in `keys`.
+    pub fn sign_register(&mut self, identity: &crate::keys::IdentityKey) -> Result<()> {
         let msg = signing_message(&self.txid());
-        let spend = keys.sign_spend(CTX_TX, &msg)?;
-        let recovery = if with_recovery { Some(keys.sign_recovery(CTX_TX, &msg)?) } else { None };
         match &mut self.action {
-            Some(Action::FromStake { sig, recovery_sig, .. }) => {
-                *sig = spend;
-                *recovery_sig = recovery;
+            Some(Action::Register { pubkey, sig, .. }) if *pubkey == identity.public_bytes() => {
+                *sig = identity.sign(crate::CTX_ATTEST, &msg)?;
                 Ok(())
             }
-            _ => Err(Error::Invalid("this is not a stake-paid action".into())),
+            _ => Err(Error::Invalid("this transaction does not register this validator key".into())),
         }
     }
 
@@ -365,14 +365,20 @@ impl Tx {
         }
     }
 
-    /// Add a correctly-sized placeholder signature so the byte size used for the fee is the real
-    /// one. The signature does not enter the transaction id, so this changes nothing afterwards.
-    pub fn pad_for_size(&mut self) {
-        for input in &mut self.inputs {
-            if input.spend_sig.is_empty() {
-                input.spend_sig = vec![0u8; 2420];
-            }
+    /// The size the transaction will have once signed with `spend` and/or `recovery`. The
+    /// sender's bundle must already be in `keys`.
+    pub fn signed_size(&self, spend: bool, recovery: bool) -> usize {
+        let mut copy = self.clone();
+        copy.spend_sig = if spend { vec![0u8; SIGNATURE_BYTES] } else { Vec::new() };
+        copy.recovery_sig = if recovery { Some(vec![0u8; SIGNATURE_BYTES]) } else { None };
+        match &mut copy.action {
+            Some(Action::TrustSelf { sig, .. })
+            | Some(Action::Freeze { sig, .. })
+            | Some(Action::Heartbeat { sig, .. })
+            | Some(Action::Register { sig, .. }) => *sig = vec![0u8; SIGNATURE_BYTES],
+            _ => {}
         }
+        copy.size()
     }
 
     pub fn total_out(&self) -> Result<Amount> {
@@ -395,6 +401,9 @@ impl Tx {
         self.outputs.iter().filter(|o| &o.address != sender).map(|o| o.amount.0).sum()
     }
 }
+
+/// Size of an ML-DSA-44 signature.
+pub const SIGNATURE_BYTES: usize = 2_420;
 
 /// What actually gets signed: the transaction id, with an explicit prefix so this signature can
 /// never be confused with a peer handshake or an attestation.
@@ -420,13 +429,29 @@ mod tests {
         let k = keys();
         let mut tx = Tx::new(TxKind::Transfer, NETWORK_TEST);
         tx.keys.push(k.public());
-        tx.inputs.push(Input::new(Hash32::of(b"prev"), 0, 0));
+        tx.inputs.push(Input::new(Hash32::of(b"prev"), 0));
         tx.outputs.push(Output::immediate(k.address(NETWORK_TEST, AddressKind::Direct), Amount::from_wok(1)));
-        let id = tx.txid();
-        tx.inputs[0].spend_sig = vec![1, 2, 3];
+        let (id, full) = (tx.txid(), tx.full_hash());
+        tx.spend_sig = vec![1, 2, 3];
         assert_eq!(tx.txid(), id);
-        tx.inputs[0].recovery_sig = Some(vec![9]);
+        assert_ne!(tx.full_hash(), full, "a block commits to the signatures");
+        tx.recovery_sig = Some(vec![9]);
         assert_eq!(tx.txid(), id);
+    }
+
+    #[test]
+    fn the_signed_size_is_exact() {
+        let k = keys();
+        let mut tx = Tx::new(TxKind::Transfer, NETWORK_TEST);
+        tx.set_sender(&k).unwrap();
+        for i in 0..5 {
+            tx.inputs.push(Input::new(Hash32::of(b"prev"), i));
+        }
+        let (one, both) = (tx.signed_size(true, false), tx.signed_size(true, true));
+        tx.sign_spend(&k).unwrap();
+        assert_eq!(tx.size(), one);
+        tx.sign_both(&k).unwrap();
+        assert_eq!(tx.size(), both);
     }
 
     #[test]
@@ -434,15 +459,15 @@ mod tests {
         let k = keys();
         let mut tx = Tx::new(TxKind::Transfer, NETWORK_TEST);
         tx.keys.push(k.public());
-        tx.inputs.push(Input::new(Hash32::of(b"prev"), 0, 0));
+        tx.inputs.push(Input::new(Hash32::of(b"prev"), 0));
         tx.outputs.push(Output::immediate(k.address(NETWORK_TEST, AddressKind::Direct), Amount::from_wok(1)));
         tx.sign_spend(&k).unwrap();
         let msg = signing_message(&tx.txid());
-        assert!(crate::keys::verify_with(&k.public().spend_pk, CTX_TX, &msg, &tx.inputs[0].spend_sig));
+        assert!(crate::keys::verify_with(&k.public().spend_pk, CTX_TX, &msg, &tx.spend_sig));
 
         let mut tampered = tx.clone();
         tampered.fee = Amount(1);
         let msg2 = signing_message(&tampered.txid());
-        assert!(!crate::keys::verify_with(&k.public().spend_pk, CTX_TX, &msg2, &tx.inputs[0].spend_sig));
+        assert!(!crate::keys::verify_with(&k.public().spend_pk, CTX_TX, &msg2, &tx.spend_sig));
     }
 }

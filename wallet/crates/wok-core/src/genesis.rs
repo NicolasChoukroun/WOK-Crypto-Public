@@ -12,7 +12,7 @@ use crate::error::{Error, Result};
 use crate::hash::Hash32;
 use crate::state::{ChainState, KeyPolicy, OutPoint, Stake, Utxo, Validator};
 use crate::tx::{Output, Release};
-use crate::{NETWORK_DEV, NETWORK_TEST, PROTOCOL_VERSION};
+use crate::{NETWORK_DEV, NETWORK_TEST};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct GenesisAllocation {
@@ -45,8 +45,9 @@ pub struct GenesisValidator {
     pub pubkey: Vec<u8>,
     pub reward: Address,
     pub stake: Amount,
-    /// Entity label (e.g. "founder"). All validators sharing a label hold fewer than one third
-    /// of the committee seats, so a known entity can never finalise blocks alone.
+    /// Entity label (e.g. "founder"), for the published concentration figures. It limits nothing:
+    /// votes follow stake, and an entity that holds two thirds of the stake does finalise alone.
+    /// The wallet and the inspector show that share, so it is disclosed rather than hidden.
     #[serde(default)]
     pub entity: Option<String>,
     /// The stake cannot be unstaked before this time (genesis vesting of a staked allocation).
@@ -76,9 +77,13 @@ pub struct GenesisSpec {
     /// Operator commission on a committee seat's share, in basis points, for every validator.
     #[serde(default = "default_commission")]
     pub commission_bps: u64,
-    /// The protocol the chain is born on. Absent in a 1.2 genesis, which is protocol 4.
+    /// The protocol the chain is born on.
+    #[serde(default = "default_protocol")]
+    pub protocol: u16,
+    /// Who may admit validators while the chain is young (`Action::Admit`). `None`: anyone with the
+    /// minimum bond may register from the first block.
     #[serde(default)]
-    pub protocol: Option<u16>,
+    pub registrar: Option<Address>,
     pub allocations: Vec<GenesisAllocation>,
     pub validators: Vec<GenesisValidator>,
 }
@@ -87,11 +92,8 @@ fn default_threshold() -> Amount {
     crate::consensus::SPEND_THRESHOLD
 }
 
-/// The protocol a chain built from this genesis starts on. A 1.2 genesis (no such field) is
-/// protocol 4, so its genesis block and its history are exactly 1.2's; the first block a newer
-/// node writes is the fork.
-pub fn genesis_protocol(spec: &GenesisSpec) -> u16 {
-    spec.protocol.unwrap_or(crate::LEGACY_PROTOCOL)
+fn default_protocol() -> u16 {
+    crate::PROTOCOL
 }
 
 fn default_commission() -> u64 {
@@ -132,10 +134,11 @@ impl GenesisSpec {
         if self.commission_bps > 10_000 {
             return Err(Error::Genesis("commission_bps above 100 %".into()));
         }
-        if let Some(p) = self.protocol {
-            if p < crate::LEGACY_PROTOCOL || p > crate::PROTOCOL {
-                return Err(Error::Genesis(format!("genesis protocol {p} is not supported by this release")));
-            }
+        if self.protocol == 0 || self.protocol > crate::PROTOCOL {
+            return Err(Error::Genesis(format!("genesis protocol {} is not supported by this release", self.protocol)));
+        }
+        if self.registrar.map(|r| r.network != self.network).unwrap_or(false) {
+            return Err(Error::Genesis("the registrar address belongs to another network".into()));
         }
         for (i, a) in self.allocations.iter().enumerate() {
             if a.address.network != self.network {
@@ -160,13 +163,11 @@ impl GenesisSpec {
         Ok(())
     }
 
+    /// The chain's identity: the one value every node, snapshot, vote and proof of this chain
+    /// carries (`ChainState::genesis_hash`). It is the hash of this file, so it is known before the
+    /// genesis block is built and the state root can commit to it.
     pub fn hash(&self) -> Hash32 {
-        // A genesis that uses nothing protocol 5 added keeps the hash release 1.2 gave it, so an
-        // existing network, its chain files and its peers are still recognised.
-        if let Some(v4) = crate::legacy::genesis_v4_bytes(self) {
-            return Hash32::tagged(b"wok/genesis/v1", &[&v4]);
-        }
-        Hash32::tagged(b"wok/genesis/v5", &[&bincode::serialize(self).expect("spec")])
+        Hash32::tagged(b"wok/genesis/v1", &[&bincode::serialize(self).expect("spec")])
     }
 
     /// The development network: one validator, and a faucet whose seed is published in
@@ -187,7 +188,8 @@ impl GenesisSpec {
             fee_reserve_bps: crate::consensus::FEE_RESERVE_BPS,
             proof_images: Vec::new(),
             commission_bps: crate::consensus::COMMISSION_BPS,
-            protocol: None,
+            protocol: crate::PROTOCOL,
+            registrar: None,
             allocations: vec![GenesisAllocation {
                 address: faucet,
                 amount: Amount(900_000_000 * UNIT),
@@ -217,7 +219,8 @@ impl GenesisSpec {
             fee_reserve_bps: crate::consensus::FEE_RESERVE_BPS,
             proof_images: Vec::new(),
             commission_bps: crate::consensus::COMMISSION_BPS,
-            protocol: Some(crate::PROTOCOL),
+            protocol: crate::PROTOCOL,
+            registrar: None,
             allocations: Vec::new(),
             validators,
         }
@@ -243,8 +246,10 @@ pub fn build(spec: &GenesisSpec) -> Result<(Block, ChainState)> {
     state.escrow_threshold = spec.escrow_threshold;
     state.fee_reserve_bps = spec.fee_reserve_bps;
     state.commission_bps = spec.commission_bps;
-    state.protocol = genesis_protocol(spec);
+    state.protocol = spec.protocol;
     state.protocol_since_ms = 0;
+    state.registrar = spec.registrar;
+    state.genesis_hash = spec.hash();
     state.proof_images = spec.proof_images.iter().copied().collect();
     let alloc_id = Hash32::tagged(b"wok/genesis-alloc", &[&spec.hash().0]);
     let mut index = 0u32;
@@ -348,12 +353,18 @@ pub fn build(spec: &GenesisSpec) -> Result<(Block, ChainState)> {
             let d = rec.delegations.entry(id).or_insert(Amount::ZERO);
             *d = d.checked_add(amount)?;
             if let Some(vest) = &allocation.vesting {
+                let first_unlock_ms = spec.timestamp_ms + vest.cliff_ms;
                 let entry = rec.vesting.entry(id).or_insert(crate::state::StakeVesting {
                     amount: Amount::ZERO,
-                    first_unlock_ms: spec.timestamp_ms + vest.cliff_ms,
+                    first_unlock_ms,
                     tranches: vest.tranches,
                     interval_ms: vest.interval_ms,
                 });
+                // One schedule per address and validator: silently using the first one would
+                // release the second allocation on the wrong dates.
+                if (entry.first_unlock_ms, entry.tranches, entry.interval_ms) != (first_unlock_ms, vest.tranches, vest.interval_ms) {
+                    return Err(Error::Genesis("one address has two vesting schedules with one validator: use separate addresses".into()));
+                }
                 entry.amount = entry.amount.checked_add(amount)?;
             }
         }
@@ -367,21 +378,19 @@ pub fn build(spec: &GenesisSpec) -> Result<(Block, ChainState)> {
     state.head_time_ms = spec.timestamp_ms;
     state.epoch_start_ms = spec.timestamp_ms;
     state.epoch_seed = Hash32::tagged(b"wok/epoch-seed/genesis", &[&spec.hash().0]);
-    let size = crate::consensus::committee_size_for(0, 0, state.eligible().len());
-    state.committee = state.select_committee(state.epoch_seed, 0, size);
+    state.committee = state.next_committee();
     if state.committee.is_empty() {
         return Err(Error::Genesis("genesis needs at least one validator with the minimum bond".into()));
     }
-    let born_protocol = genesis_protocol(spec);
     let header = BlockHeader {
-        version: if born_protocol == crate::LEGACY_PROTOCOL { PROTOCOL_VERSION } else { born_protocol },
+        version: spec.protocol,
         network: spec.network,
         height: 0,
         round: 0,
         epoch: 0,
         prev_hash: Hash32::ZERO,
         committee_size: state.committee.len() as u16,
-        quorum: crate::consensus::quorum(state.committee.len()) as u16,
+        committee_power: crate::block::committee_power(&state.committee),
         utxo_root: state.utxo_root(),
         key_state_root: state.key_state_root(),
         validator_root: state.validator_root(),
@@ -401,6 +410,6 @@ pub fn build(spec: &GenesisSpec) -> Result<(Block, ChainState)> {
     };
     let block = Block { header, txs: Vec::new(), evidence: Vec::new(), qc: None };
     state.head = block.hash();
-    state.genesis_hash = block.hash();
+    state.build_index();
     Ok((block, state))
 }

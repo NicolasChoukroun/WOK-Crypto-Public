@@ -72,8 +72,9 @@ pub const MAX_INPUTS: usize = 256;
 /// Largest transaction a node accepts (256 inputs with signatures fit comfortably).
 pub const MAX_TX_BYTES: usize = 1_024 * 1_024;
 
-/// Committee limits and epoch length.
-pub const COMMITTEE_MIN: usize = 7;
+/// Largest committee. Every eligible validator has a seat until there are more than this; then the
+/// ones with the most stake do. There is no draw: a small sample of a large set can, with bad
+/// luck, hand two thirds of the votes to someone who owns far less than two thirds of the stake.
 pub const COMMITTEE_MAX: usize = 64;
 pub const EPOCH_BLOCKS: u64 = 1_000;
 
@@ -87,16 +88,11 @@ pub const EVIDENCE_MAX_AGE_BLOCKS: u64 = 100_000;
 /// Minimum operator self-bond for a validator to be eligible for the committee. Priced identity:
 /// a free identity would let one person register a million validators (design review §2.2).
 pub const MIN_VALIDATOR_BOND: Amount = Amount(10_000 * UNIT);
-/// No validator's selection weight may exceed this share of all staked WOK. Stake above the cap
-/// earns no extra seats and no extra fees, so a large holder has a reason to spread delegation.
+/// No validator's fee and proposer weight may exceed this share of all eligible stake. Stake above
+/// the cap earns no extra fees, so a large holder has a reason to spread delegation. The cap never
+/// applies to *votes*: capping the votes of a large stake would hand the chain to whoever registers
+/// a few small validators (see `has_quorum`).
 pub const MAX_STAKE_SHARE_BPS: u64 = 1_500; // 15 %
-/// No weight curve. Stake counts linearly up to `MAX_STAKE_SHARE_BPS` and is capped there (see
-/// `state::capped_weights`). The square-root knee that 1.1.0 shipped was removed on 2026-12-13: it
-/// made every validator above 1 % of eligible stake earn less than its stake's share, so income did
-/// not follow stake and APR fell with size. Splitting stake never yields more than proportional
-/// weight under the cap; a holder above the cap spreads it to earn its full share, which is the
-/// intended pressure.
-pub const WEIGHT_IS_LINEAR: bool = true;
 /// Of the validators' share of each block's fees (after the reserve's 5 %), this part goes to the
 /// base pool instead of the committee. The pool is paid once per epoch to every *active* staker,
 /// pro rata to plain stake (no cap, no curve), delegators included. Splitting stake across many
@@ -127,11 +123,17 @@ pub const PROVER_HEAD_START_MS: u64 = 6 * 3_600 * 1_000;
 pub const SLASH_EQUIVOCATION_BPS: u64 = 5_000; // 50 %
 /// An epoch ends after this many blocks or this much time, whichever comes first.
 pub const EPOCH_MAX_MS: u64 = 24 * 3_600 * 1_000;
-/// Committee sizing: one seat per this many transactions per minute in the last epoch.
-pub const TX_PER_MIN_PER_SEAT: u64 = 250;
-/// Committee resize step and hysteresis (§4.6).
-pub const RESIZE_STEP_BPS: u64 = 5_000; // ±50 % per epoch
-pub const RESIZE_HYSTERESIS_BPS: u64 = 2_000; // ignore changes under 20 %
+/// The admission phase ends by itself at the first epoch that starts with this many eligible
+/// validators: from then on anyone with the minimum bond may register. The registrar can end it
+/// earlier (`Action::OpenRegistration`), never later.
+pub const OPEN_REGISTRATION_AT: usize = 21;
+/// Stake an address must hold to be in the draw for prover of the day. Without it the draw could
+/// be filled with free addresses.
+pub const MIN_PROVER_STAKE: Amount = Amount(1_000 * UNIT);
+/// Smallest partial unstake, and the most unbonding entries one address may have open: every
+/// entry is consensus state for 30 days.
+pub const MIN_UNSTAKE: Amount = Amount(UNIT);
+pub const MAX_UNBONDING_ENTRIES: usize = 32;
 /// Raising an address's global daily cap above the ordinary ceiling is allowed up to this
 /// multiple of the threshold (exchanges, merchants), takes effect only after the 48 h cool-off,
 /// and needs the recovery key. Lowering a cap is immediate.
@@ -140,34 +142,18 @@ pub const HIGH_CAP_MULT: u64 = 2_000;
 /// above it the window extends in 60 s steps to 240 s, or closes at the byte cap.
 pub const WINDOW_BACKLOG_BYTES: usize = 2 * 1024 * 1024;
 
-/// Weight of one validator: `stake`, capped by the caller at `MAX_STAKE_SHARE_BPS` of all eligible
+/// Fee and proposer weight of one validator: `stake`, capped by the caller at `MAX_STAKE_SHARE_BPS` of all eligible
 /// stake. Linear, so income is proportional for everyone below the cap. Never zero for a staked
 /// validator.
 pub fn reward_weight(stake: u64, cap: u64) -> u64 {
     stake.min(cap).max(1)
 }
 
-/// Quorum for `n` committee members: `floor(2n/3) + 1`.
-pub fn quorum(n: usize) -> usize {
-    (2 * n) / 3 + 1
-}
-
-/// Committee size for an epoch, from the transaction rate of the previous epoch, the current size
-/// (resize step and hysteresis), and the number of eligible validators.
-pub fn committee_size_for(tx_per_min: u64, current: usize, eligible: usize) -> usize {
-    let target = tx_per_min.div_ceil(TX_PER_MIN_PER_SEAT) as usize;
-    let mut target = target.clamp(COMMITTEE_MIN, COMMITTEE_MAX);
-    if current > 0 {
-        let lo = (current * (10_000 - RESIZE_STEP_BPS as usize) / 10_000).max(COMMITTEE_MIN);
-        let hi = (current * (10_000 + RESIZE_STEP_BPS as usize) / 10_000).clamp(COMMITTEE_MIN, COMMITTEE_MAX);
-        let lo = lo.min(hi);
-        target = target.clamp(lo, hi);
-        let diff = target.abs_diff(current);
-        if diff * 10_000 < current * RESIZE_HYSTERESIS_BPS as usize {
-            target = current;
-        }
-    }
-    target.min(eligible).max(1.min(eligible))
+/// A quorum: strictly more than two thirds of the committee's voting power. Power is the stake
+/// behind each member when the epoch began, uncapped, so finalising a block takes two thirds of the
+/// stake, however many validators it is split into.
+pub fn has_quorum(signed: u128, total: u128) -> bool {
+    total > 0 && signed * 3 > total * 2
 }
 
 /// The fee for moving `amount` in a transaction of `bytes` bytes.
@@ -202,20 +188,16 @@ mod tests {
     use crate::Amount;
 
     #[test]
-    fn quorum_rule() {
-        assert_eq!(quorum(7), 5);
-        assert_eq!(quorum(9), 7);
-        assert_eq!(quorum(64), 43);
-    }
-
-    #[test]
-    fn committee_sizing() {
-        assert_eq!(committee_size_for(0, 0, 100), 7);
-        assert_eq!(committee_size_for(10_000, 0, 100), 40);
-        assert_eq!(committee_size_for(100_000, 0, 100), 64);
-        assert_eq!(committee_size_for(100_000, 8, 100), 12); // +50 % step
-        assert_eq!(committee_size_for(0, 7, 3), 3); // never more than eligible
-        assert_eq!(committee_size_for(2_000, 8, 100), 8); // hysteresis
+    fn a_quorum_is_more_than_two_thirds_of_the_stake() {
+        assert!(!has_quorum(2, 3), "exactly two thirds is not enough");
+        assert!(has_quorum(5, 7));
+        assert!(!has_quorum(4, 7));
+        assert!(has_quorum(1, 1));
+        assert!(!has_quorum(0, 0));
+        // Three validators at the minimum bond against one with 100 M.
+        let (small, big) = (3 * MIN_VALIDATOR_BOND.0 as u128, 100_000_000 * UNIT as u128);
+        assert!(!has_quorum(small, small + big));
+        assert!(has_quorum(big, small + big));
     }
 
     #[test]
