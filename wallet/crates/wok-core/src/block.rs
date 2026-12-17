@@ -179,7 +179,7 @@ impl DoubleSign {
         if state.slashed.contains(&self.id()) {
             return Err(Error::Invalid("this equivocation was already punished".into()));
         }
-        if a.height + consensus::EVIDENCE_MAX_AGE_BLOCKS < state.height {
+        if a.height.saturating_add(consensus::EVIDENCE_MAX_AGE_BLOCKS) < state.height {
             return Err(Error::Invalid("evidence is too old".into()));
         }
         if !state.eligible().iter().any(|v| v.id != a.validator) {
@@ -207,6 +207,14 @@ impl Block {
         bincode::serialized_size(self).unwrap_or(u64::MAX) as usize
     }
 
+    /// The size the block cap applies to: everything the producer chose. The certificate is added
+    /// after the vote, so counting it would let a block pass the vote and then be refused as final,
+    /// which no node could ever get past.
+    pub fn body_size(&self) -> usize {
+        let qc = bincode::serialized_size(&self.qc).unwrap_or(0) as usize;
+        self.size() - qc
+    }
+
     pub fn tx_root(&self) -> Hash32 {
         tx_root(&self.txs)
     }
@@ -222,8 +230,14 @@ impl Block {
     }
 
     pub fn total_fees(&self) -> Amount {
-        Amount(self.txs.iter().map(|t| t.fee.0).sum())
+        total_fees(&self.txs)
     }
+}
+
+/// Fees of all transactions. They are summed before each one is checked against the coins it
+/// spends, so made-up fees must not overflow the sum; a block with such a fee is refused later.
+fn total_fees(txs: &[Tx]) -> Amount {
+    Amount(txs.iter().fold(0u64, |sum, t| sum.saturating_add(t.fee.0)))
 }
 
 /// Root over the block's transactions, signatures included (`Tx::full_hash`).
@@ -359,7 +373,7 @@ pub fn execute_owned(
     let prev_epoch_seed = next.epoch_seed;
     let prev_epoch_first_block = next.epoch_first_block;
     let prev_epoch_start_ms = next.epoch_start_ms;
-    let total: u64 = txs.iter().map(|t| t.fee.0).sum();
+    let total = total_fees(txs).0;
     let split = fee_split(&next, total);
     next.height = height;
     next.head_time_ms = timestamp_ms;
@@ -466,7 +480,7 @@ pub fn header_for(
         evidence_root: evidence_root(evidence),
         timestamp_ms,
         tx_count: txs.len() as u32,
-        total_fees: Amount(txs.iter().map(|t| t.fee.0).sum()),
+        total_fees: total_fees(txs),
         fee_reserve: d.fee_reserve,
         escrow_threshold: state.escrow_threshold.0,
         producer_id,
@@ -517,7 +531,7 @@ fn check_header_against(state: &ChainState, block: &Block, now_ms: u64) -> Resul
     if h.epoch != state.epoch {
         return Err(Error::Invalid("wrong epoch".into()));
     }
-    if h.timestamp_ms <= state.head_time_ms || h.timestamp_ms > now_ms + consensus::MAX_CLOCK_DRIFT_MS {
+    if h.timestamp_ms <= state.head_time_ms || h.timestamp_ms > now_ms.saturating_add(consensus::MAX_CLOCK_DRIFT_MS) {
         return Err(Error::Timestamp);
     }
     // A leader of round r cannot claim its slot before the slot opens.
@@ -525,7 +539,7 @@ fn check_header_against(state: &ChainState, block: &Block, now_ms: u64) -> Resul
     if h.timestamp_ms < slot_open {
         return Err(Error::Timestamp);
     }
-    if block.txs.len() > MAX_TXS_PER_BLOCK || block.size() > BLOCK_BYTE_CAP {
+    if block.txs.len() > MAX_TXS_PER_BLOCK || block.body_size() > BLOCK_BYTE_CAP {
         return Err(Error::BlockTooLarge);
     }
     if !block.body_matches_header() {
@@ -588,4 +602,29 @@ pub fn apply_block(state: &mut ChainState, block: &Block, now_ms: u64) -> Result
     let next = check_proposal(state, block, now_ms)?;
     *state = next;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The certificate comes after the vote: it must not decide whether the block is too large.
+    #[test]
+    fn the_certificate_does_not_count_towards_the_block_cap() {
+        let (_, state) = crate::genesis::build(&crate::genesis::GenesisSpec::dev()).unwrap();
+        let header = header_for(&state, &[], &[], [0; 32], 0, state.head_time_ms + 1).unwrap();
+        let mut block = Block { header, txs: vec![], evidence: vec![], qc: None };
+        let voted = block.body_size();
+        let signer = Attestation { validator: [1; 32], signature: vec![7; 3_309] };
+        block.qc = Some(QuorumCertificate { height: 1, round: 0, block: block.hash(), signers: vec![signer; 43] });
+        assert_eq!(block.body_size(), voted);
+        assert!(block.size() > voted + 43 * 3_309);
+    }
+
+    #[test]
+    fn made_up_fees_do_not_overflow_the_sum() {
+        let mut tx = Tx::new(crate::TxKind::Transfer, crate::NETWORK_DEV);
+        tx.fee = Amount(u64::MAX);
+        assert_eq!(total_fees(&[tx.clone(), tx]), Amount(u64::MAX));
+    }
 }
