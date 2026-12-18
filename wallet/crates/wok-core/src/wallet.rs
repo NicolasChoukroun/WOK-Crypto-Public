@@ -24,8 +24,11 @@ pub fn quote(
     now_ms: u64,
 ) -> consensus::FeeQuote {
     let estimate = 4_600 + memo_len;
-    let base = consensus::fee_for(amount, estimate, false);
-    let fee = consensus::fee_for(amount, estimate, escrow);
+    // A payment to the sender's own address is change: consensus charges it on size only
+    // (`fee_base = against_global`, which skips outputs to the sender). Price it the same way.
+    let fee_base = if to == from { Amount::ZERO } else { amount };
+    let base = consensus::fee_for(fee_base, estimate, false);
+    let fee = consensus::fee_for(fee_base, estimate, escrow);
     let mut policy = state.policy(from);
     policy.roll(now_ms);
     let remaining_dest = policy.remaining_destination(to, now_ms);
@@ -60,11 +63,12 @@ fn spendable(state: &ChainState, from: &Address, now_ms: u64) -> Vec<Utxo> {
     list
 }
 
-fn pick_inputs(state: &ChainState, from: &Address, need: Amount, now_ms: u64) -> Result<Vec<Utxo>> {
+fn pick_inputs(state: &ChainState, from: &Address, need: Amount, returned: usize, now_ms: u64) -> Result<Vec<Utxo>> {
+    let at_least = state.must_spend(from, returned, now_ms);
     let mut sum = 0u64;
     let mut picked = Vec::new();
     for utxo in spendable(state, from, now_ms) {
-        if sum >= need.0 {
+        if sum >= need.0 && picked.len() >= at_least {
             break;
         }
         sum += utxo.output.amount.0;
@@ -143,9 +147,11 @@ fn settle_fee(
 ) -> Result<()> {
     tx.set_sender(keys)?;
     tx.inputs.clear();
+    // What comes back to the sender: payments to itself, and the change.
+    let returned = 1 + tx.outputs.iter().filter(|o| o.address == *from).count();
     let mut fee = fee_at_size(tx, fee_base, escrowed, signers);
     loop {
-        let chosen = pick_inputs(state, from, extra_need.checked_add(fee)?, now_ms)?;
+        let chosen = pick_inputs(state, from, extra_need.checked_add(fee)?, returned, now_ms)?;
         tx.inputs.clear();
         add_inputs(tx, &chosen);
         let next = fee_at_size(tx, fee_base, escrowed, signers);
@@ -242,14 +248,19 @@ fn build_transfer_inner(
     if escrow && to.kind == crate::AddressKind::Direct {
         return Err(Error::EscrowToDirect);
     }
-    if !escrow && amount > state.escrow_threshold && !state.policy(from).destination_trusted(to, now_ms) {
+    if !escrow && to != from && amount > state.escrow_threshold && !state.policy(from).destination_trusted(to, now_ms) {
         // Above the threshold, an untrusted payee must go through escrow, and only an Escrow
         // address may receive it. A trusted payee is paid immediately, whatever its type.
+        // A payment to the sender's own address is change, not a payment to a payee.
         return Err(match to.kind {
             crate::AddressKind::Direct => Error::DirectAboveThreshold,
             crate::AddressKind::Escrow => Error::PayeeCoolOff,
         });
     }
+    // Consensus charges a transfer on the value that leaves the sender: outputs addressed to the
+    // sender are change and cost the minimum fee only. A self-send (a merge of coins) is priced
+    // the same way here, so consolidation is not 50x more expensive than the chain requires.
+    let fee_base = if to == from { Amount::ZERO } else { amount };
     let mut tx = Tx::new(TxKind::Transfer, state.network);
     tx.valid_until_height = height + 120;
     let mut out = if escrow { Output::escrowed(*to, amount, *from) } else { Output::immediate(*to, amount) };
@@ -266,7 +277,7 @@ fn build_transfer_inner(
             }
             tx.inputs.push(Input::new(op.txid, op.index));
         }
-        tx.fee = fee_at_size(&tx, amount, escrow, signers);
+        tx.fee = fee_at_size(&tx, fee_base, escrow, signers);
         if reserve {
             state.check_reserve(tx.fee, height + 1, now_ms)?;
             if input_sum(state, &tx) != amount.0 {
@@ -280,7 +291,7 @@ fn build_transfer_inner(
             return Err(Error::InsufficientInputs);
         }
     } else {
-        settle_fee(state, &mut tx, keys, from, amount, amount, escrow, signers, now_ms)?;
+        settle_fee(state, &mut tx, keys, from, fee_base, amount, escrow, signers, now_ms)?;
     }
     // Write the change explicitly. The chain would derive the same amount, but a transaction that
     // names its change is one a wallet can re-sign with a higher fee later (`bump_fee`); with the
@@ -290,7 +301,7 @@ fn build_transfer_inner(
     if rest > 0 {
         tx.outputs.push(Output::immediate(*from, Amount(rest)));
         // The extra output grew the transaction; pay for its bytes out of the change.
-        let size_fee = fee_at_size(&tx, amount, escrow, signers);
+        let size_fee = fee_at_size(&tx, fee_base, escrow, signers);
         if size_fee > tx.fee {
             let diff = size_fee.0 - tx.fee.0;
             if diff >= rest {
@@ -405,6 +416,39 @@ pub fn build_rotate(state: &ChainState, keys: &WalletKeys, from: &Address, to: &
         tx.fee = fee;
         tx.outputs[0].amount = Amount(total - fee.0);
         tx.sign_recovery(keys)?;
+        out.push(tx);
+    }
+    if out.is_empty() {
+        return Err(Error::InsufficientInputs);
+    }
+    Ok(out)
+}
+
+/// Merge the spendable outputs of an address: per chunk of at most `MAX_INPUTS` (256) coins, one
+/// Transfer back to the same address with one output. Consensus treats an output to the sender as
+/// change (fee on size only, no threshold, no daily cap), so this is the cheapest transaction the
+/// chain allows: about the minimum fee for 256 coins. It needs only the spend key, and it is what
+/// keeps the UTXO set proportional to the number of active addresses rather than to payments.
+pub fn build_consolidate(state: &ChainState, keys: &WalletKeys, from: &Address, height: u64, now_ms: u64) -> Result<Vec<Tx>> {
+    let mut out = Vec::new();
+    let signers = Signers::ordinary(state, from, now_ms);
+    for utxos in spendable(state, from, now_ms).chunks(MAX_INPUTS) {
+        if utxos.len() < 2 {
+            continue; // one coin is nothing to merge
+        }
+        let total: u64 = utxos.iter().map(|u| u.output.amount.0).sum();
+        let mut tx = Tx::new(TxKind::Transfer, state.network);
+        tx.valid_until_height = height + 120;
+        tx.set_sender(keys)?;
+        add_inputs(&mut tx, utxos);
+        tx.outputs.push(Output::immediate(*from, Amount(total)));
+        let fee = fee_at_size(&tx, Amount::ZERO, false, signers);
+        if total <= fee.0 {
+            break;
+        }
+        tx.fee = fee;
+        tx.outputs[0].amount = Amount(total - fee.0);
+        sign_ordinary(state, &mut tx, keys, from, now_ms)?;
         out.push(tx);
     }
     if out.is_empty() {
@@ -660,4 +704,40 @@ pub fn build_heartbeat(state: &ChainState, identity: &crate::keys::IdentityKey) 
         *s = sig;
     }
     Ok(tx)
+}
+
+/// Move `amount` of `from`'s participation stake into a delegation to `validator`.
+pub fn build_activate(
+    state: &ChainState,
+    keys: &WalletKeys,
+    from: &Address,
+    validator: [u8; 32],
+    amount: Amount,
+    height: u64,
+    now_ms: u64,
+) -> Result<Tx> {
+    if amount == Amount::ZERO {
+        return Err(Error::Invalid("amount must be positive".into()));
+    }
+    staking_tx(state, keys, from, Action::Activate { validator, amount }, Some(crate::participation::PARTICIPATION), height, now_ms)
+}
+
+/// A validator's batch of enrolments for the current epoch, signed with its identity key.
+pub fn build_join(state: &ChainState, identity: &IdentityKey, entries: Vec<crate::tx::JoinEntry>) -> Result<Tx> {
+    let mut tx = Tx::new(TxKind::Attest, state.network);
+    tx.valid_until_height = state.height + 1_000;
+    tx.action = Some(Action::Join { witness: identity.id(), epoch: state.epoch, entries, sig: Vec::new() });
+    let signature = identity.sign(crate::CTX_ATTEST, &crate::tx::signing_message(&tx.txid()))?;
+    if let Some(Action::Join { sig, .. }) = &mut tx.action {
+        *sig = signature;
+    }
+    Ok(tx)
+}
+
+/// A wallet's attestation for the current epoch. `reveal` is its hash chain's value for that epoch.
+pub fn build_attest(state: &ChainState, id: [u8; 32], reveal: crate::Hash32) -> Tx {
+    let mut tx = Tx::new(TxKind::Attest, state.network);
+    tx.valid_until_height = state.height + 1_000;
+    tx.action = Some(Action::Attest { id, epoch: state.epoch, checkpoint: state.epoch_checkpoint(), reveal });
+    tx
 }

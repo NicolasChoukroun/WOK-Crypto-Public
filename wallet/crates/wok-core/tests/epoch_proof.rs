@@ -1,132 +1,25 @@
 //! The epoch statement the STARK proves (`epoch_proof::run_epoch`), run natively on real blocks
 //! with real ML-DSA signatures, and the ways a dishonest prover could try to bend it.
 
+mod common;
+
+use common::*;
 use wok_core::block::{apply_block, header_for, leader, Attestation, Block, QuorumCertificate, Vote, VoteKind};
-use wok_core::consensus::{self, EPOCH_MAX_MS};
-use wok_core::epoch_proof::{claim_links, header_roots, run_epoch, set_proof_verifier, state_roots, EpochClaim, EpochWitness};
-use wok_core::genesis::{self, GenesisSpec, GenesisValidator};
-use wok_core::keys::{IdentityKey, WalletKeys};
-use wok_core::state::ChainState;
-use wok_core::wallet::build_transfer;
-use wok_core::{Action, Address, AddressKind, Amount, Tx, TxKind, NETWORK_DEV, UNIT};
+use wok_core::consensus;
+use wok_core::epoch_proof::{claim_links, header_roots, set_proof_verifier, state_roots, EpochClaim, EpochWitness, PreviousProof};
+use wok_core::keys::IdentityKey;
+use wok_core::{Hash32, NETWORK_DEV};
 
-fn faucet() -> WalletKeys {
-    WalletKeys::from_seeds([0xA5; 32], [0xA6; 32])
-}
-fn user(n: u8) -> WalletKeys {
-    WalletKeys::from_seeds([n; 32], [n.wrapping_add(100); 32])
-}
-fn addr(k: &WalletKeys) -> Address {
-    k.address(NETWORK_DEV, AddressKind::Direct)
-}
-fn validators() -> Vec<IdentityKey> {
-    (0..4u8).map(|i| IdentityKey::from_seed([0x30 + i; 32])).collect()
-}
-fn prover() -> Address {
-    addr(&user(150))
+/// The previous proof's receipt is checked like a claim's: it must read `ok`.
+fn run_epoch(w: EpochWitness) -> wok_core::Result<EpochClaim> {
+    wok_core::epoch_proof::run_epoch(w, |p| fake_verifier(&p.claim, &p.receipt, &[]))
 }
 
-/// A recorded chain: every block, and the state right after every epoch boundary.
-pub struct Recorded {
-    pub state: ChainState,
-    pub now: u64,
-    pub genesis: Block,
-    pub blocks: Vec<Block>,
-    /// (header that opened the epoch, state after it), one per epoch, in order.
-    pub openings: Vec<(Block, ChainState)>,
-}
-
-impl Recorded {
-    /// The witness for epoch `e`.
-    pub fn witness(&self, e: usize) -> EpochWitness {
-        let (opening, state) = &self.openings[e];
-        let from = opening.header.height;
-        let blocks: Vec<Block> = self
-            .blocks
-            .iter()
-            .filter(|b| b.header.height > from && b.header.epoch == state.epoch)
-            .cloned()
-            .collect();
-        EpochWitness { start_header: opening.header.clone(), start_state: state.clone(), blocks, reward_to: prover(), proof_image: Some([7; 8]) }
-    }
-}
-
-/// Four validators, `epochs` epochs, `per_block` transfers in each of `blocks_per_epoch` blocks.
-pub fn record(epochs: usize, blocks_per_epoch: usize, per_block: usize) -> Recorded {
-    let ids = validators();
-    let mut spec = GenesisSpec::dev();
-    spec.validators = ids
-        .iter()
-        .enumerate()
-        .map(|(i, v)| GenesisValidator {
-            pubkey: v.public_bytes(),
-            reward: addr(&user(200 + i as u8)),
-            stake: Amount(25_000_000 * UNIT),
-            entity: None,
-            locked_until_ms: None,
-        })
-        .collect();
-    let (genesis_block, mut st) = genesis::build(&spec).unwrap();
-    let mut now = spec.timestamp_ms + 60_000;
-    let mut rec = Recorded {
-        state: st.clone(),
-        now,
-        genesis: genesis_block.clone(),
-        blocks: Vec::new(),
-        openings: vec![(genesis_block, st.clone())],
-    };
-    let mut payee = 1u8;
-    for _ in 0..epochs {
-        let epoch_start = st.epoch_start_ms;
-        for b in 0..blocks_per_epoch {
-            let closing = b + 1 == blocks_per_epoch;
-            if closing {
-                now = now.max(epoch_start + EPOCH_MAX_MS);
-            }
-            let mut txs: Vec<Tx> = Vec::new();
-            // Every transfer in a block spends a different coin: the faucet pays the previous
-            // payees forward so the block holds several independent signatures.
-            let mut scratch = st.clone();
-            for _ in 0..per_block {
-                let to = addr(&user(payee));
-                payee = payee % 90 + 1;
-                let tx = build_transfer(&scratch, &faucet(), &addr(&faucet()), &to, Amount::from_wok(10), false, None, scratch.height, now).unwrap();
-                let plan = scratch.validate(&tx, scratch.height + 1, now).unwrap();
-                scratch.apply(&tx, &plan, scratch.height + 1, now).unwrap();
-                txs.push(tx);
-            }
-            let block = commit(&mut st, &ids, txs, now).unwrap();
-            assert_eq!(block.header.is_epoch_boundary(), closing, "the test chain closes epochs where it means to");
-            rec.blocks.push(block.clone());
-            if closing {
-                rec.openings.push((block, st.clone()));
-            }
-            now += 61_000;
-        }
-    }
-    rec.state = st;
-    rec.now = now;
-    rec
-}
-
-/// Produce, certify and apply one block.
-fn commit(st: &mut ChainState, ids: &[IdentityKey], txs: Vec<Tx>, now: u64) -> wok_core::Result<Block> {
-    let l = leader(st.epoch_seed, st.height + 1, 0, &st.committee).unwrap().id;
-    let header = header_for(st, &txs, &[], l, 0, now)?;
-    let mut block = Block { header, txs, evidence: vec![], qc: None };
-    let digest = block.hash();
-    let signers: Vec<Attestation> = st
-        .committee
-        .iter()
-        .map(|m| {
-            let k = ids.iter().find(|k| k.id() == m.id).unwrap();
-            let v = Vote::sign(&st.genesis_hash, VoteKind::Precommit, block.header.height, 0, digest, k).unwrap();
-            Attestation { validator: m.id, signature: v.signature }
-        })
-        .collect();
-    block.qc = Some(QuorumCertificate { height: block.header.height, round: 0, block: digest, signers });
-    apply_block(st, &block, now)?;
-    Ok(block)
+/// The witness of epoch `e` extending `claim`.
+fn extending(rec: &Recorded, e: usize, claim: &EpochClaim) -> EpochWitness {
+    let mut w = rec.witness(e);
+    w.previous = Some(PreviousProof { claim: claim.clone(), image: [7; 8], receipt: b"ok".to_vec() });
+    w
 }
 
 /// Set by `fake_verifier` when consensus hands it exactly the id set `[7, 0, …]`.
@@ -143,12 +36,6 @@ fn fake_verifier(_claim: &EpochClaim, receipt: &[u8], allowed: &[[u32; 8]]) -> w
     } else {
         Err(wok_core::Error::Invalid("bad receipt".into()))
     }
-}
-
-fn claim_tx(claim: EpochClaim, receipt: &[u8]) -> Tx {
-    let mut tx = Tx::new(TxKind::Prove, NETWORK_DEV);
-    tx.action = Some(Action::EpochProof { claim, receipt: receipt.to_vec() });
-    tx
 }
 
 #[test]
@@ -262,20 +149,154 @@ fn an_honest_epoch_proves_and_links_to_its_checkpoints() {
         assert_eq!(claim.transactions, 6);
         assert_eq!(claim.end_roots, header_roots(&end));
         assert_eq!(claim.end_roots, state_roots(&rec.openings[e + 1].1));
-        claim_links(&claim, NETWORK_DEV, rec.state.genesis_hash, &start, &end).unwrap();
+        let (start, end) = (start.digest(), end.digest());
+        claim_links(&claim, NETWORK_DEV, rec.state.genesis_hash, &[start], end).unwrap();
         // The proof of epoch e does not link to any other pair of headers.
-        assert!(claim_links(&claim, NETWORK_DEV, rec.state.genesis_hash, &end, &end).is_err());
+        assert!(claim_links(&claim, NETWORK_DEV, rec.state.genesis_hash, &[end], end).is_err());
+        assert!(claim_links(&claim, NETWORK_DEV, rec.state.genesis_hash, &[start], start).is_err());
+        // Alone, it covers its own epoch only.
+        assert_eq!((claim.proven_from, claim.origin), (e as u64, start));
+        assert_eq!(claim.from_genesis(rec.genesis.hash()), e == 0);
+    }
+}
+
+/// Three epochs, each proof extending the one before: the last one covers all of them.
+#[test]
+fn a_proof_extends_the_one_before_it_back_to_genesis() {
+    let rec = record(3, 2, 1);
+    let mut claim = run_epoch(rec.witness(0)).unwrap();
+    for e in 1..3 {
+        claim = run_epoch(extending(&rec, e, &claim)).unwrap();
+        assert_eq!((claim.epoch, claim.proven_from), (e as u64, 0));
+        assert!(claim.from_genesis(rec.genesis.hash()));
+        assert_eq!(claim.verified_images, vec![[7; 8]], "the program of the proof it extends");
+        assert_eq!(claim.start_header, rec.openings[e].0.hash(), "its own epoch's opening, for the bounty");
+        assert_eq!(claim.end_header, rec.openings[e + 1].0.hash());
     }
 }
 
 #[test]
-fn certificates_are_not_needed_inside_the_proof() {
+fn a_previous_proof_that_does_not_fit_is_refused() {
+    let rec = record(3, 2, 1);
+    let first = run_epoch(rec.witness(0)).unwrap();
+    assert!(run_epoch(extending(&rec, 1, &first)).is_ok());
+    let refused = |e: usize, c: EpochClaim| assert!(run_epoch(extending(&rec, e, &c)).is_err());
+    refused(0, first.clone()); // nothing comes before epoch 0
+    refused(2, first.clone()); // an epoch is missing in between
+    let change = |f: &dyn Fn(&mut EpochClaim)| {
+        let mut c = first.clone();
+        f(&mut c);
+        refused(1, c);
+    };
+    change(&|c| c.end_header = Hash32::ZERO);
+    change(&|c| c.end_height += 1);
+    change(&|c| c.end_roots[0] = Hash32::ZERO);
+    change(&|c| c.epoch = 1);
+    change(&|c| c.epoch = u64::MAX);
+    change(&|c| c.statement_version -= 1);
+    change(&|c| c.network += 1);
+    change(&|c| c.genesis_hash = Hash32::ZERO);
+    // The receipt itself.
+    let mut w = extending(&rec, 1, &first);
+    w.previous.as_mut().unwrap().receipt = b"forged".to_vec();
+    assert!(run_epoch(w).is_err());
+}
+
+/// A program trusted anywhere below must reach the top, where every verifier looks.
+#[test]
+fn every_program_relied_on_is_stated_in_the_claim() {
+    let rec = record(2, 2, 1);
+    let mut first = run_epoch(rec.witness(0)).unwrap();
+    first.verified_images = vec![[66; 8]];
+    let claim = run_epoch(extending(&rec, 1, &first)).unwrap();
+    assert_eq!(claim.verified_images, vec![[7; 8], [66; 8]]);
+    // The same through a proof claim inside a block.
+    set_proof_verifier(fake_verifier);
+    let mut rec = record(1, 2, 1);
+    push(&mut rec, vec![]);
+    let mut first = run_epoch(rec.witness(0)).unwrap();
+    first.verified_images = vec![[66; 8]];
+    close_epoch(&mut rec, vec![claim_tx(first, b"ok")]);
+    let claim = run_epoch(rec.witness(1)).unwrap();
+    assert_eq!(claim.verified_images, vec![[7; 8], [66; 8]]);
+}
+
+/// Only a proof that extends the chain's run is paid; a proof standing alone is paid once the run
+/// has been stuck for `PROOF_RESTART_MS`.
+#[test]
+fn a_lone_proof_is_paid_only_after_a_gap() {
+    set_proof_verifier(fake_verifier);
+    let mut rec = record(2, 2, 1);
+    push(&mut rec, vec![]);
+    let ids = validators();
+    let opened = rec.state.prover_bounties[&0].opened_ms;
+    let alone = run_epoch(rec.witness(1)).unwrap();
+    let first = run_epoch(rec.witness(0)).unwrap();
+    let chained = run_epoch(extending(&rec, 1, &first)).unwrap();
+    assert!(commit(&mut rec.state.clone(), &ids, vec![claim_tx(alone.clone(), b"ok")], rec.now).is_err());
+    // Epoch 1's proof, extending epoch 0's, needs no payment of epoch 0 first.
+    let mut st = rec.state.clone();
+    commit(&mut st, &ids, vec![claim_tx(chained.clone(), b"ok")], rec.now).unwrap();
+    assert_eq!((st.proof_run.from, st.proof_run.next), (0, 2));
+    commit(&mut st, &ids, vec![claim_tx(first.clone(), b"ok")], rec.now + 61_000).unwrap();
+    assert_eq!((st.proof_run.from, st.proof_run.next), (0, 2));
+    // Nobody proved epoch 0 for 20 days: epoch 1 may start again, and from then on only its run counts.
+    let mut st = rec.state.clone();
+    let late = opened + consensus::PROOF_RESTART_MS;
+    assert!(!st.may_restart_proofs(1, late - 1) && st.may_restart_proofs(1, late));
+    commit(&mut st, &ids, vec![claim_tx(alone.clone(), b"ok")], late).unwrap();
+    assert_eq!((st.proof_run.from, st.proof_run.origin, st.proof_run.next), (1, alone.origin, 2));
+    assert!(commit(&mut st, &ids, vec![claim_tx(first, b"ok")], late + 61_000).is_err());
+}
+
+#[test]
+fn the_proof_needs_the_closing_certificate_and_no_other() {
     let rec = record(1, 3, 1);
     let mut w = rec.witness(0);
-    for b in &mut w.blocks {
-        b.qc = None;
-    }
-    assert!(run_epoch(w).is_ok());
+    w.trim_certificates();
+    assert!(w.blocks[..2].iter().all(|b| b.qc.is_none()));
+    // Four equal validators: three signatures are more than two thirds, two are not.
+    assert_eq!(w.blocks[2].qc.as_ref().unwrap().signers.len(), 3);
+    assert_eq!(run_epoch(w.clone()).unwrap(), run_epoch(rec.witness(0)).unwrap());
+    let refused = |change: &dyn Fn(&mut Option<QuorumCertificate>)| {
+        let mut w = w.clone();
+        change(&mut w.blocks[2].qc);
+        assert!(run_epoch(w).is_err());
+    };
+    refused(&|qc| *qc = None);
+    refused(&|qc| drop(qc.as_mut().unwrap().signers.pop()));
+    refused(&|qc| qc.as_mut().unwrap().signers[0].signature[100] ^= 1);
+    refused(&|qc| {
+        let s = &mut qc.as_mut().unwrap().signers;
+        s[2] = s[0].clone();
+    });
+    refused(&|qc| *qc = rec.blocks[1].qc.clone());
+    // Somebody who is not in the committee.
+    refused(&|qc| {
+        let last = rec.blocks.last().unwrap();
+        let k = IdentityKey::from_seed([0x77; 32]);
+        let v = Vote::sign(&rec.state.genesis_hash, VoteKind::Precommit, last.header.height, 0, last.hash(), &k).unwrap();
+        qc.as_mut().unwrap().signers[2] = Attestation { validator: k.id(), signature: v.signature };
+    });
+}
+
+/// A valid history that its committee never signed, closed by the same blocks with another time:
+/// the old signatures do not fit it.
+#[test]
+fn a_private_history_without_the_committee_is_refused() {
+    let rec = record(1, 2, 1);
+    let mut w = rec.witness(0);
+    let opening = w.start_state.clone();
+    let mut st = opening.clone();
+    let first = w.blocks[0].clone();
+    apply_block(&mut st, &first, first.header.timestamp_ms).unwrap();
+    let at = w.blocks[1].header.timestamp_ms + 1;
+    let l = leader(st.epoch_seed, st.height + 1, 0, &st.committee).unwrap().id;
+    let header = header_for(&st, &[], &[], l, 0, at).unwrap();
+    w.blocks[1] = Block { header, txs: vec![], evidence: vec![], qc: w.blocks[1].qc.clone() };
+    // The block itself follows every rule.
+    assert!(wok_core::block::check_proposal_owned(st, &w.blocks[1], at, true).is_ok());
+    assert!(matches!(run_epoch(w), Err(wok_core::Error::BadQuorum)));
 }
 
 #[test]
@@ -332,7 +353,8 @@ fn a_closing_header_with_other_roots_is_refused() {
 }
 
 /// Writes witnesses for the zkVM benchmark: `WOK_WITNESS_DIR=… cargo test --release -p wok-core
-/// --test epoch_proof write_witnesses -- --ignored`. Sizes from `WOK_WITNESS_SHAPE=blocks,txs`.
+/// --test epoch_proof write_witnesses -- --ignored`. Sizes from `WOK_WITNESS_SHAPE=blocks,txs`,
+/// committee from `WOK_WITNESS_VALIDATORS`.
 #[test]
 #[ignore]
 fn write_witnesses() {
@@ -340,12 +362,16 @@ fn write_witnesses() {
     let shape = std::env::var("WOK_WITNESS_SHAPE").unwrap_or_else(|_| "4,4".into());
     let mut it = shape.split(',').map(|x| x.trim().parse::<usize>().unwrap());
     let (blocks, txs) = (it.next().unwrap(), it.next().unwrap());
-    let rec = record(1, blocks, txs);
-    let mut w = rec.witness(0);
-    w.proof_image = None; // no proof claims inside: the real prover accepts any image then
-    let claim = run_epoch(w.clone()).unwrap();
-    let path = format!("{dir}/witness-{blocks}x{txs}.bin");
-    std::fs::write(&path, bincode::serialize(&w).unwrap()).unwrap();
-    std::fs::write(format!("{dir}/witness-{blocks}x{txs}.claim.json"), serde_json::to_string_pretty(&claim).unwrap()).unwrap();
-    println!("wrote {path}");
+    // Two epochs: the second is for measuring with and without the first one's proof.
+    // `WOK_WITNESS_VALIDATORS` sets how many seats sign the closing block (4 unless given).
+    let seats = std::env::var("WOK_WITNESS_VALIDATORS").map_or(4, |v| v.parse::<u8>().unwrap());
+    let rec = record_with(validators_n(seats), 2, blocks, txs);
+    for e in 0..2 {
+        let mut w = rec.witness(e);
+        w.proof_image = None; // no proof claims inside: the real prover accepts any image then
+        run_epoch(w.clone()).unwrap();
+        let path = format!("{dir}/witness-{blocks}x{txs}-{seats}v-{e}.bin");
+        std::fs::write(&path, bincode::serialize(&w).unwrap()).unwrap();
+        println!("wrote {path}");
+    }
 }

@@ -22,8 +22,9 @@ pub enum TxKind {
     Rotate = 2,
     /// Stake or unstake. Signed with the spend key.
     Delegate = 3,
-    /// A validator heartbeat (`Action::Heartbeat`). Finality attestations still travel in the
-    /// block's QC.
+    /// A free message of a running node: a wallet's attestation (`Action::Attest`), a validator's
+    /// enrolment of new wallets (`Action::Join`) or its heartbeat (`Action::Heartbeat`). No inputs,
+    /// no fee. Finality votes still travel in the block's QC.
     Attest = 4,
     /// Change the trusted set or the daily caps. Signed with the recovery key. Added in v1 so the
     /// policy rules of §4.7 are reachable on chain at all (see docs/PROTOCOL.md).
@@ -167,13 +168,13 @@ pub enum Action {
     /// Unstake part of a delegation. The amount enters the 30-day unbonding like a full unstake.
     UnstakePart { validator: [u8; 32], amount: Amount },
     /// Opt in or out of restaking: when on, every fee reward paid to this address (committee
-    /// share and base pool) is added to its stake instead of arriving liquid. On by default (the
+    /// share and basic pool) is added to its stake instead of arriving liquid. On by default (the
     /// owner's decision of 2026-12-13, replacing handoff rule 12's opt-in); only the address's own
     /// signed transaction can change it.
     SetCompound { on: bool },
     /// A validator's liveness signal for `epoch`, in a `TxKind::Attest` with no inputs and no fee.
     /// Signed by the validator's identity key over the transaction id. Only a validator that sent
-    /// one (or registered) during an epoch shares that epoch's base pool.
+    /// one (or registered) during an epoch is paid its committee share in it.
     Heartbeat { validator: [u8; 32], epoch: u64, sig: Vec<u8> },
     /// Volunteer (or stop volunteering) as an epoch prover, in a `Delegate` signed by the
     /// address. Opting in earns nothing by itself: it only puts the address in the draw for the
@@ -186,8 +187,8 @@ pub enum Action {
     /// A staking action paid from stake, for an address whose coins are all bonded: without it,
     /// an address with nothing liquid could never unstake or turn restaking off. A `Delegate`
     /// with no inputs and no outputs, signed by `address` like any spend. `action` is `Unstake`,
-    /// `UnstakePart`, `SetCompound` or `ProverOptIn`. The fee comes out of the delegation to
-    /// `fee_from` (for an unstake, out of the amount unstaked).
+    /// `UnstakePart`, `Activate`, `SetCompound` or `ProverOptIn`. The fee comes out of the delegation to
+    /// `fee_from` (for an unstake or an activation, out of the amount moved).
     ///
     /// It spends no output, so nothing else would stop it from being sent twice: `nonce` must
     /// equal the address's counter (`Stake::nonce`), which every such action raises by one.
@@ -199,6 +200,28 @@ pub enum Action {
     /// registrar may send it, and it cannot be undone. It also happens by itself once
     /// `OPEN_REGISTRATION_AT` validators are eligible.
     OpenRegistration,
+    /// Enrol new wallets as participants, in a `TxKind::Attest` with no inputs and no fee. `witness`
+    /// is a validator on the committee, whose key signs the transaction id: it answers for the
+    /// identities it lets in, within its quota for `epoch` (`consensus::JOINS_PER_EPOCH`). One
+    /// signature covers the whole batch, so a million wallets cost the chain no million signatures.
+    Join { witness: [u8; 32], epoch: u64, entries: Vec<JoinEntry>, sig: Vec<u8> },
+    /// One wallet's attestation for `epoch`: "I am running, and I follow the chain that opened this
+    /// epoch with `checkpoint`". Free, at most once per epoch, in a `TxKind::Attest`. `reveal` is the
+    /// next value of the hash chain the wallet committed to when it enrolled (`crate::participation`):
+    /// only that wallet could know it, it costs 32 bytes instead of a 2 420-byte signature, and it
+    /// is as safe against a quantum computer as the hash. The payee was fixed at enrolment, so a
+    /// copied attestation pays its owner.
+    Attest { id: [u8; 32], epoch: u64, checkpoint: Hash32, reveal: Hash32 },
+    /// Move `amount` of the sender's participation stake (which has no validator and no vote) into
+    /// a delegation to `validator`, at once and without unbonding.
+    Activate { validator: [u8; 32], amount: Amount },
+}
+
+/// One wallet being enrolled: where its rewards go, and the end of its hash chain.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JoinEntry {
+    pub address: Address,
+    pub tip: Hash32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -261,6 +284,7 @@ impl Tx {
             Some(Action::TrustSelf { sig, .. })
             | Some(Action::Freeze { sig, .. })
             | Some(Action::Heartbeat { sig, .. })
+            | Some(Action::Join { sig, .. })
             | Some(Action::Register { sig, .. }) => sig.clear(),
             _ => {}
         }
@@ -375,6 +399,7 @@ impl Tx {
             Some(Action::TrustSelf { sig, .. })
             | Some(Action::Freeze { sig, .. })
             | Some(Action::Heartbeat { sig, .. })
+            | Some(Action::Join { sig, .. })
             | Some(Action::Register { sig, .. }) => *sig = vec![0u8; SIGNATURE_BYTES],
             _ => {}
         }

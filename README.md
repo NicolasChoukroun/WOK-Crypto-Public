@@ -27,8 +27,7 @@ you choose, validates the chain and earns fees.
   the people who secure the chain. They are never burned.
 - **Zero-knowledge, zero-retention.** Each closed epoch is proved by a STARK that any node checks in
   milliseconds. Transaction bodies are deleted after 30 days, while headers and state are kept. The
-  proof code is built and has had an AI-assisted review (Claude and DeepSeek), not yet an
-  independent audit. The canonical chain is still chosen by the committee's signed checkpoints.
+  canonical chain is chosen by the committee's signed checkpoints.
 - **Rules in consensus, not in the app.** Daily caps, a 48-hour cool-off on new payees, one-hour
   escrow and a separate recovery key are enforced by every node. Someone who steals your computer
   still cannot raise your limits or rotate your keys.
@@ -95,8 +94,7 @@ On Linux, the desktop shell also needs the GTK and WebKit headers
 wallet and see its addresses, and there is no chain and no balance. Developers can run a test network
 ([node deployment](wallet/docs/NODE-DEPLOYMENT.md)). At launch, the 350 million WOK founder
 allocation is delegated across all genesis validators. Their operators cast the votes. A registrar
-admits validators until registration opens. **The code has had an AI-assisted review (Claude and DeepSeek), but no
-independent security audit and no legal review yet**, and both are needed before a mainnet. Amounts are public in this version, and a memo is public unless sealed to the payee's payment code; privacy is not claimed. See [Known limits](wallet/README.md#known-limits) for the full list.
+admits validators until registration opens. Amounts are public in this version, and a memo is public unless sealed to the payee's payment code; privacy is not claimed. See [Known limits](wallet/README.md#known-limits) for the full list.
 
 ## License
 

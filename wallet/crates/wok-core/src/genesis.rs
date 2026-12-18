@@ -12,7 +12,7 @@ use crate::error::{Error, Result};
 use crate::hash::Hash32;
 use crate::state::{ChainState, KeyPolicy, OutPoint, Stake, Utxo, Validator};
 use crate::tx::{Output, Release};
-use crate::{NETWORK_DEV, NETWORK_TEST};
+use crate::{NETWORK_DEV, NETWORK_MAIN, NETWORK_TEST};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct GenesisAllocation {
@@ -84,12 +84,31 @@ pub struct GenesisSpec {
     /// minimum bond may register from the first block.
     #[serde(default)]
     pub registrar: Option<Address>,
+    /// Length of an epoch: this many blocks or this long, whichever comes first. The main network
+    /// runs the protocol's values (1 000 blocks, 24 h); a test network may shorten them, so that a
+    /// rehearsal sees several payouts in an hour instead of in days.
+    #[serde(default = "default_epoch_blocks")]
+    pub epoch_blocks: u64,
+    #[serde(default = "default_epoch_ms")]
+    pub epoch_ms: u64,
     pub allocations: Vec<GenesisAllocation>,
     pub validators: Vec<GenesisValidator>,
 }
 
 fn default_threshold() -> Amount {
     crate::consensus::SPEND_THRESHOLD
+}
+
+/// The oldest protocol a chain can be born on: the first whose epoch proof extends the one before it
+/// and that limits the unspent outputs of an address, which are not optional.
+pub const FIRST_PROTOCOL: u16 = 3;
+
+pub fn default_epoch_blocks() -> u64 {
+    crate::consensus::EPOCH_BLOCKS
+}
+
+pub fn default_epoch_ms() -> u64 {
+    crate::consensus::EPOCH_MAX_MS
 }
 
 fn default_protocol() -> u16 {
@@ -128,13 +147,25 @@ impl GenesisSpec {
         if self.escrow_threshold == Amount::ZERO {
             return Err(Error::Genesis("escrow_threshold must be positive".into()));
         }
-        if self.fee_reserve_bps > 10_000 {
-            return Err(Error::Genesis("fee_reserve_bps above 100 %".into()));
+        // The reserve is taken from the total beside the prover's and the basic pool's fixed
+        // shares. Anything above the remainder would leave a negative committee share.
+        let reserved = self.fee_reserve_bps + crate::consensus::PROVER_SHARE_BPS + crate::consensus::BASIC_SHARE_BPS;
+        if reserved > 10_000 {
+            return Err(Error::Genesis(format!(
+                "fee_reserve_bps {} leaves nothing for the committee: the prover ({} bp) and basic pool ({} bp) shares are fixed",
+                self.fee_reserve_bps, crate::consensus::PROVER_SHARE_BPS, crate::consensus::BASIC_SHARE_BPS
+            )));
         }
         if self.commission_bps > 10_000 {
             return Err(Error::Genesis("commission_bps above 100 %".into()));
         }
-        if self.protocol == 0 || self.protocol > crate::PROTOCOL {
+        if self.epoch_blocks < 2 || self.epoch_ms < 10_000 {
+            return Err(Error::Genesis("an epoch needs at least 2 blocks and 10 seconds".into()));
+        }
+        if self.network == NETWORK_MAIN && (self.epoch_blocks, self.epoch_ms) != (default_epoch_blocks(), default_epoch_ms()) {
+            return Err(Error::Genesis("the main network runs the protocol's epoch length".into()));
+        }
+        if self.protocol < FIRST_PROTOCOL || self.protocol > crate::PROTOCOL {
             return Err(Error::Genesis(format!("genesis protocol {} is not supported by this release", self.protocol)));
         }
         if self.registrar.map(|r| r.network != self.network).unwrap_or(false) {
@@ -168,7 +199,7 @@ impl GenesisSpec {
     /// genesis block is built and the state root can commit to it.
     pub fn hash(&self) -> Hash32 {
         // Prelaunch state layout revision. Never reuse the previous test chain's files or peers.
-        Hash32::tagged(b"wok/genesis/v1-r2", &[&bincode::serialize(self).expect("spec")])
+        Hash32::tagged(b"wok/genesis/v2", &[&bincode::serialize(self).expect("spec")])
     }
 
     /// The development network: one validator, and a faucet whose seed is published in
@@ -191,6 +222,8 @@ impl GenesisSpec {
             commission_bps: crate::consensus::COMMISSION_BPS,
             protocol: crate::PROTOCOL,
             registrar: None,
+            epoch_blocks: default_epoch_blocks(),
+            epoch_ms: default_epoch_ms(),
             allocations: vec![GenesisAllocation {
                 address: faucet,
                 amount: Amount(900_000_000 * UNIT),
@@ -222,6 +255,8 @@ impl GenesisSpec {
             commission_bps: crate::consensus::COMMISSION_BPS,
             protocol: crate::PROTOCOL,
             registrar: None,
+            epoch_blocks: default_epoch_blocks(),
+            epoch_ms: default_epoch_ms(),
             allocations: Vec::new(),
             validators,
         }
@@ -250,6 +285,8 @@ pub fn build(spec: &GenesisSpec) -> Result<(Block, ChainState)> {
     state.protocol = spec.protocol;
     state.protocol_since_ms = 0;
     state.registrar = spec.registrar;
+    state.epoch_blocks = spec.epoch_blocks;
+    state.epoch_ms = spec.epoch_ms;
     state.genesis_hash = spec.hash();
     state.proof_images = spec.proof_images.iter().copied().collect();
     let alloc_id = Hash32::tagged(b"wok/genesis-alloc", &[&spec.hash().0]);
@@ -383,6 +420,8 @@ pub fn build(spec: &GenesisSpec) -> Result<(Block, ChainState)> {
     if state.committee.is_empty() {
         return Err(Error::Genesis("genesis needs at least one validator with the minimum bond".into()));
     }
+    // The genesis committee is the active set of epoch 0.
+    state.open_epoch_active();
     let header = BlockHeader {
         version: spec.protocol,
         network: spec.network,

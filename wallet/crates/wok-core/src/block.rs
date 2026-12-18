@@ -144,6 +144,20 @@ impl QuorumCertificate {
         }
         Ok(())
     }
+
+    /// Keep the fewest signers that still make a quorum: those with the most voting power.
+    pub fn trim(&mut self, committee: &[CommitteeMember]) {
+        let power = |a: &Attestation| committee.iter().find(|m| m.id == a.validator).map_or(0, |m| m.power) as u128;
+        let total = committee_power(committee) as u128;
+        self.signers.sort_by_key(|a| std::cmp::Reverse(power(a)));
+        let mut signed = 0u128;
+        if let Some(enough) = self.signers.iter().position(|a| {
+            signed += power(a);
+            consensus::has_quorum(signed, total)
+        }) {
+            self.signers.truncate(enough + 1);
+        }
+    }
 }
 
 /// Total voting power of a committee. The whole supply fits a `u64`, so this cannot overflow.
@@ -273,13 +287,16 @@ pub fn leader(seed: Hash32, height: u64, round: u32, committee: &[CommitteeMembe
         .map(|(_, m)| m)
 }
 
-/// Fees split: `fee_reserve_bps` to the reserve; of the rest, `BASE_REWARD_BPS` to the base pool
-/// (paid per epoch to all active stake) and the remainder to the committee by weight.
+/// How a block's fees are split, each share taken from the total: 5 % to the reserve
+/// (`fee_reserve_bps`), 12 % to the epoch's prover, 20 % to the basic pool (divided equally, once
+/// per epoch, among every wallet that attested) and the remaining 63 % to the validators on the
+/// committee by weight, who share it with their delegators.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FeeSplit {
     pub reserve: u64,
     /// For the epoch STARK bounty (`consensus::PROVER_SHARE_BPS`).
     pub prover: u64,
+    /// For every attesting wallet (`consensus::BASIC_SHARE_BPS`).
     pub base: u64,
     pub to_validators: u64,
     pub validators: Vec<([u8; 32], u64)>,
@@ -289,33 +306,34 @@ pub fn fee_split(state: &ChainState, total: u64) -> FeeSplit {
     if total == 0 {
         return FeeSplit::default();
     }
-    // The committee share is paid only to seats that have proved liveness in this epoch (the
-    // heartbeat in consensus state), so a validator that is drawn but offline earns nothing and
-    // its share goes to the members that are running. A certificate cannot be used here: the
-    // epoch STARK deliberately excludes QCs, so a QC-dependent split could not be proved. Until
-    // the first heartbeat of a new epoch lands, every seat is paid; the window is seconds.
-    let active: Vec<&crate::state::CommitteeMember> = state
-        .committee
-        .iter()
-        .filter(|m| {
-            state
-                .validators
-                .get(&m.id)
-                .map(|v| !v.jailed && v.active_epoch >= state.epoch)
-                .unwrap_or(false)
-        })
-        .collect();
-    let paid: Vec<&crate::state::CommitteeMember> =
-        if active.is_empty() { state.committee.iter().collect() } else { active };
+    // The committee share goes only to seats that proved liveness in the epoch before this one.
+    // That set is fixed when the epoch starts (`ChainState::epoch_active`), not read from the
+    // heartbeats arriving during it: a block producer decides which transactions go into its
+    // block, so a live test would let a leader leave out every other seat's heartbeat and take
+    // the whole committee share for itself. A certificate cannot be used here either: the epoch
+    // STARK deliberately excludes QCs, so a QC-dependent split could not be proved. With no seat
+    // ever active, every seat is paid.
+    let paid: Vec<&crate::state::CommitteeMember> = if state.epoch_active.is_empty() {
+        state.committee.iter().collect()
+    } else {
+        let active: Vec<&crate::state::CommitteeMember> = state
+            .committee
+            .iter()
+            .filter(|m| {
+                state.epoch_active.contains(&m.id)
+                    && state.validators.get(&m.id).map(|v| !v.jailed).unwrap_or(false)
+            })
+            .collect();
+        if active.is_empty() { state.committee.iter().collect() } else { active }
+    };
     let weight: u128 = paid.iter().map(|m| m.weight as u128).sum();
     if weight == 0 {
         return FeeSplit { reserve: total, prover: 0, base: 0, to_validators: 0, validators: Vec::new() };
     }
     let reserve = ((total as u128 * state.fee_reserve_bps as u128) / 10_000) as u64;
     let prover = ((total as u128 * consensus::PROVER_SHARE_BPS as u128) / 10_000) as u64;
-    let after_reserve = total - reserve - prover;
-    let base = ((after_reserve as u128 * consensus::BASE_REWARD_BPS as u128) / 10_000) as u64;
-    let to_validators = after_reserve - base;
+    let base = ((total as u128 * consensus::BASIC_SHARE_BPS as u128) / 10_000) as u64;
+    let to_validators = total - reserve - prover - base;
     let mut out = Vec::with_capacity(paid.len());
     let mut given = 0u64;
     for (i, m) in paid.iter().enumerate() {
@@ -380,11 +398,16 @@ pub fn execute_owned(
     let mut expelled = false;
     for e in evidence {
         e.check(&next)?;
-        next.slashed.insert(e.id());
-        let seated = next.committee.iter().any(|m| m.id == e.a.validator);
+        // A validator is slashed once: a second proof of equivocation by a validator already
+        // jailed is recorded as punished but moves no further stake.
         let was_jailed = next.validators.get(&e.a.validator).map(|v| v.jailed).unwrap_or(true);
+        next.slashed.insert(e.id());
+        if was_jailed {
+            continue;
+        }
+        let seated = next.committee.iter().any(|m| m.id == e.a.validator);
         next.slash(&e.a.validator);
-        expelled |= seated && !was_jailed;
+        expelled |= seated;
     }
     let mut seen = BTreeSet::new();
     for tx in txs {
@@ -409,18 +432,18 @@ pub fn execute_owned(
     next.prover_pool = Amount(next.prover_pool.0.saturating_add(split.prover));
     next.expire_prover_bounties(timestamp_ms);
 
-    // Epoch boundary: every EPOCH_BLOCKS blocks, or after 24 h, whichever comes first. A member
+    // Epoch boundary: after `epoch_blocks` blocks (1 000) or `epoch_ms` (24 h), whichever comes
+    // first. A member
     // caught voting twice ends the epoch at once, so it keeps its vote for no further block; the
     // boundary header hands over to the next committee like any other.
     let mut next_committee = Vec::new();
-    if expelled || height.saturating_sub(next.epoch_start_height) >= consensus::EPOCH_BLOCKS || timestamp_ms.saturating_sub(prev_epoch_start_ms) >= consensus::EPOCH_MAX_MS {
+    if expelled || height.saturating_sub(next.epoch_start_height) >= next.epoch_blocks || timestamp_ms.saturating_sub(prev_epoch_start_ms) >= next.epoch_ms {
         let elapsed = timestamp_ms.saturating_sub(prev_epoch_start_ms).max(60_000);
         let rate = next.epoch_tx_count.saturating_mul(60_000) / elapsed;
         let epoch = prev_epoch + 1;
         let seed = Hash32::tagged(b"wok/epoch-seed", &[&prev_epoch_seed.0, &prev_epoch_first_block.0, &epoch.to_le_bytes()]);
-        // Pay the closing epoch's base pool first, so rewards restaked from the delegator pools are
-        // not counted in that epoch's base-pool shares; then settle the delegator pools.
-        next.distribute_base_pool(height, timestamp_ms)?;
+        // Allot the basic pool to this epoch's attesters, then settle the delegator pools.
+        next.close_basic_pool()?;
         next.distribute_delegator_pools(height, timestamp_ms)?;
         // Enough validators have joined: the registrar's say ends here, for good.
         if next.registrar.is_some() && next.eligible().len() >= consensus::OPEN_REGISTRATION_AT {
@@ -431,6 +454,7 @@ pub fn execute_owned(
             return Err(Error::Invalid("no eligible validator left for the next epoch".into()));
         }
         next.epoch = epoch;
+        next.open_participation(height, timestamp_ms)?;
         next.epoch_seed = seed;
         next.epoch_start_ms = timestamp_ms;
         next.epoch_start_height = height;
@@ -438,6 +462,10 @@ pub fn execute_owned(
         next.last_epoch_tx_per_min = rate;
         next.epoch_first_block = Hash32::ZERO;
         next.committee = committee.clone();
+        // The seats paid during this epoch are fixed here, from the liveness proved in the epoch
+        // that just ended; nothing a leader does inside the epoch (including leaving a seat's
+        // heartbeat out of a block) can change them.
+        next.open_epoch_active();
         next_committee = committee;
     }
     let roots = if with_roots {

@@ -9,13 +9,14 @@
 //!
 //! What a valid proof means is defined by `wok_core::epoch_proof::run_epoch`; this crate checks
 //! that the receipt is genuine, that it was produced by exactly that program
-//! ([`EPOCH_IMAGE_ID`]), and that its claim joins two headers this node already holds as
-//! certified.
+//! ([`EPOCH_IMAGE_ID`]), and that its claim runs from the genesis header (or the header that
+//! opened the chain's current run of proofs) to a header this node already holds as certified.
+//! The proof of an epoch contains the proof of the one before it, so the newest is the only one
+//! that matters.
 
 use risc0_zkvm::{InnerReceipt, Receipt};
 use serde::{Deserialize, Serialize};
-use wok_core::block::BlockHeader;
-pub use wok_core::epoch_proof::{EpochClaim, EpochWitness, STATEMENT_VERSION};
+pub use wok_core::epoch_proof::{EpochClaim, EpochWitness, PreviousProof, STATEMENT_VERSION};
 use wok_core::Hash32;
 
 mod image_id;
@@ -137,12 +138,10 @@ pub fn verify_receipt_with(proof: &EpochProof, image: [u32; 8], allowed: &[[u32;
     if claim != proof.claim {
         return Err(ZkError::ClaimMismatch);
     }
-    // Proof claims inside the epoch were verified by composition against `verified_image`; it must
-    // be one of the accepted epoch programs, or the recursion would trust a foreign program.
-    if let Some(inner) = claim.verified_image {
-        if !allowed.contains(&inner) {
-            return Err(ZkError::Verify("the epoch verified proofs of another program".into()));
-        }
+    // Every receipt verified under this one, at any depth, must be of an accepted epoch program, or
+    // the recursion would trust a foreign program.
+    if claim.verified_images.iter().any(|inner| !allowed.contains(inner)) {
+        return Err(ZkError::Verify("the epoch verified proofs of another program".into()));
     }
     Ok(())
 }
@@ -153,13 +152,18 @@ pub fn verify_receipt_with(proof: &EpochProof, image: [u32; 8], allowed: &[[u32;
 /// whose program id is in the list, so a guest upgrade that lists both ids is a scheduled fork.
 pub fn consensus_verifier(claim: &EpochClaim, receipt: &[u8], allowed: &[[u32; 8]]) -> wok_core::Result<()> {
     let proof = EpochProof { claim: claim.clone(), receipt: receipt.to_vec() };
+    accepted_image(&proof, allowed).map(|_| ()).map_err(|e| wok_core::Error::Invalid(format!("epoch proof: {e}")))
+}
+
+/// The accepted program this receipt is a proof of. An empty `allowed` means the compiled-in
+/// [`EPOCH_IMAGE_ID`].
+pub fn accepted_image(proof: &EpochProof, allowed: &[[u32; 8]]) -> Result<[u32; 8], ZkError> {
     let images: Vec<[u32; 8]> = if allowed.is_empty() { accepted_image_ids() } else { allowed.to_vec() };
-    for image in images.iter().copied() {
-        if verify_receipt_with(&proof, image, &images).is_ok() {
-            return Ok(());
-        }
-    }
-    Err(wok_core::Error::Invalid("epoch proof: no accepted image id verifies this receipt".into()))
+    images
+        .iter()
+        .copied()
+        .find(|image| verify_receipt_with(proof, *image, &images).is_ok())
+        .ok_or_else(|| ZkError::Verify("no accepted image id verifies this receipt".into()))
 }
 
 /// Install [`consensus_verifier`]; call once at start-up, before any block is checked.
@@ -178,26 +182,21 @@ impl EpochProof {
 }
 
 /// Everything a node checks before it stores or relays a proof: the receipt, and that the claim
-/// runs from `start` (genesis, or the checkpoint that closed the previous epoch) to `end` (the
-/// checkpoint that closed this one), on this chain. `allowed` is the chain's accepted image-id
-/// set (`ChainState::proof_images`); empty means the compiled-in [`EPOCH_IMAGE_ID`].
+/// runs from one of `origins` (the genesis header's digest for a proof from genesis) to `end` (the
+/// digest of the checkpoint that closed its epoch), on this chain. `allowed` is the chain's accepted
+/// image-id set (`ChainState::proof_images`); empty means the compiled-in [`EPOCH_IMAGE_ID`].
+/// Returns the image the receipt is a proof of.
 pub fn verify_epoch(
     proof: &EpochProof,
     network: u8,
     genesis_hash: Hash32,
-    start: &BlockHeader,
-    end: &BlockHeader,
+    origins: &[Hash32],
+    end: Hash32,
     allowed: &[[u32; 8]],
-) -> Result<(), ZkError> {
+) -> Result<[u32; 8], ZkError> {
     // The cheap link check first: a proof for the wrong headers is refused without the STARK.
-    wok_core::epoch_proof::claim_links(&proof.claim, network, genesis_hash, start, end).map_err(|e| ZkError::Link(e.to_string()))?;
-    let images: Vec<[u32; 8]> = if allowed.is_empty() { accepted_image_ids() } else { allowed.to_vec() };
-    for image in images.iter().copied() {
-        if verify_receipt_with(proof, image, &images).is_ok() {
-            return Ok(());
-        }
-    }
-    Err(ZkError::Verify("no accepted image id verifies this receipt".into()))
+    wok_core::epoch_proof::claim_links(&proof.claim, network, genesis_hash, origins, end).map_err(|e| ZkError::Link(e.to_string()))?;
+    accepted_image(proof, allowed)
 }
 
 #[cfg(test)]
@@ -219,7 +218,9 @@ mod tests {
             blocks: 1,
             transactions: 0,
             reward_to: wok_core::Address::from_hash(wok_core::AddressKind::Direct, [0u8; 32], 3),
-            verified_image: None,
+            proven_from: 0,
+            origin: Hash32::ZERO,
+            verified_images: Vec::new(),
         }
     }
 

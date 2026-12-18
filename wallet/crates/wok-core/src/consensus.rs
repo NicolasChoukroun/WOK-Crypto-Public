@@ -54,12 +54,12 @@ pub const RESERVE_MAX_TXS_PER_BLOCK: u32 = 16;
 pub const RESERVE_DAILY_BPS: u64 = 100;
 
 /// A transaction body (and the blocks that carry it) is kept for exactly this long, then deleted.
-/// Headers outlive bodies. Archive retention is opt-in and never required for sync. This number is
+/// Ordinary headers expire with bodies. Archive retention is opt-in and never required for sync. This number is
 /// the one the privacy claim rests on: do not make it configurable without changing the documents.
 pub const BODY_RETENTION_DAYS: u64 = 30;
 pub const BODY_RETENTION_SECS: u64 = BODY_RETENTION_DAYS * 24 * 3_600;
-/// Headers are kept after their bodies are gone, at least this long, before checkpoint pruning.
-pub const HEADER_RETENTION_SECS: u64 = 365 * 24 * 3_600;
+/// Epoch checkpoints are stored separately. Keep the latest certified head for snapshots.
+pub const HEADER_RETENTION_SECS: u64 = BODY_RETENTION_SECS;
 
 /// Block production window.
 pub const WINDOW_BASE_SECS: u64 = 60;
@@ -69,6 +69,18 @@ pub const MAX_TXS_PER_BLOCK: usize = 4_096;
 pub const MAX_MEMO_BYTES: usize = 64;
 pub const MAX_OUTPUTS: usize = 256;
 pub const MAX_INPUTS: usize = 256;
+/// Most spendable outputs a transaction may leave at one address, and, counted apart, most payments
+/// still in escrow. Escrowed ones cannot be merged, so if they took the room of the others anyone could
+/// block an address for an hour; the two together stay within twice this number.
+///
+/// The state then grows with the number of addresses, never with the number of payments. A payment
+/// that would give its payee one more is refused until the payee merges. The sender itself is never
+/// locked out: over the limit, it spends every coin it can (up to `MAX_INPUTS`) for one back. What
+/// the chain pays out (rewards, finished unbonding, prover bounties) is not refused, so an address
+/// can pass the limit that way and merges at its next spend. Hazard, accepted by the owner: anyone
+/// can fill an address with 64 tiny outputs, and it cannot be paid again before it merges. With 64 tiny
+/// escrows, it can take no other escrowed payment until they are released.
+pub const MAX_UTXOS_PER_ADDRESS: usize = 64;
 /// Largest transaction a node accepts (256 inputs with signatures fit comfortably).
 pub const MAX_TX_BYTES: usize = 1_024 * 1_024;
 
@@ -93,11 +105,55 @@ pub const MIN_VALIDATOR_BOND: Amount = Amount(10_000 * UNIT);
 /// applies to *votes*: capping the votes of a large stake would hand the chain to whoever registers
 /// a few small validators (see `has_quorum`).
 pub const MAX_STAKE_SHARE_BPS: u64 = 1_500; // 15 %
-/// Of the validators' share of each block's fees (after the reserve's 5 %), this part goes to the
-/// base pool instead of the committee. The pool is paid once per epoch to every *active* staker,
-/// pro rata to plain stake (no cap, no curve), delegators included. Splitting stake across many
-/// validators earns exactly nothing extra from it, so it cannot be farmed by Sybil validators.
-pub const BASE_REWARD_BPS: u64 = 3_000; // 30 %
+/// Share of every block's fees for the basic pool: 20 % of the block's total fees, divided equally,
+/// once per epoch, among every wallet that attested in that epoch (`Action::Attest`). No stake, bond
+/// or fee is needed to earn it. What is left after the reserve (5 %), the prover (12 %) and this
+/// pool, 63 %, goes to the validators on the committee and to everyone who delegated to them.
+pub const BASIC_SHARE_BPS: u64 = 2_000; // 20 %
+
+// ---- participation: every running wallet attests and is paid from the basic pool
+
+/// How many attestations one epoch is sized for. While the network has no more tickets than this,
+/// every wallet attests in every epoch; above it each epoch draws about this many, and stake buys
+/// better odds (`tickets_for`).
+pub const ATTESTERS_PER_EPOCH: u64 = 65_536;
+/// New wallets the whole committee may enrol per epoch, divided between its members by weight. A
+/// free wallet is free to duplicate, so this is the ceiling on how fast anyone, a dishonest
+/// validator included, can add identities.
+pub const JOINS_PER_EPOCH: u64 = 20_000;
+/// Most enrolments in one `Action::Join`.
+pub const MAX_JOINS_PER_TX: usize = 512;
+/// Most enrolled wallets one payee address may name. The basic pool pays every wallet the same
+/// flat share, so without this limit a single address could multiply its share by enrolling many
+/// ids that all name it. Enrolment beyond this is refused by consensus (`validate_join`).
+pub const MAX_PARTICIPANTS_PER_PAYEE: u64 = 4;
+/// A wallet attests from the second epoch after the one it enrolled in: one whole epoch of tenure.
+/// The seed of that epoch does not exist yet when it enrols, so an identity cannot be chosen to
+/// win the draw.
+pub const PARTICIPANT_TENURE_EPOCHS: u64 = 2;
+/// A wallet that attested nothing for this many epochs is paid what it is owed and dropped. Scaled
+/// up with the draw, to reduce removal when a wallet is rarely drawn.
+pub const PARTICIPANT_ABSENCE_EPOCHS: u64 = 30;
+/// Most wallets dropped at one epoch boundary.
+pub const PARTICIPANT_PRUNE_MAX: usize = 20_000;
+/// With restaking off, basic rewards wait until they reach this and are then paid in one output.
+pub const MIN_LIQUID_PAYOUT: Amount = Amount(UNIT);
+/// Stake that counts as "staking" and as "large" in the draw.
+pub const STAKER_LEVEL: Amount = Amount(1_000 * UNIT);
+pub const LARGE_STAKER_LEVEL: Amount = Amount(10_000 * UNIT);
+
+/// Tickets in the draw for an epoch's attesters: 1 at the basic level, 2 from 1 000 WOK staked,
+/// 4 from 10 000 WOK.
+pub fn tickets_for(stake: Amount) -> u64 {
+    if stake >= LARGE_STAKER_LEVEL {
+        4
+    } else if stake >= STAKER_LEVEL {
+        2
+    } else {
+        1
+    }
+}
+
 /// Operator commission on a committee seat's share, in basis points, the same for every
 /// validator and fixed at genesis (`GenesisSpec::commission_bps`; this is its default). The rest
 /// of the seat's share belongs to everyone bonded to the validator, pro rata: the operator's own
@@ -110,7 +166,7 @@ pub const COMMISSION_BPS: u64 = 1_000; // 10 %
 /// gone. The wallet counts down to it.
 pub const FORK_SETTLE_MS: u64 = BODY_RETENTION_SECS * 1_000;
 /// Share of every block's fees set aside for the epoch STARK: 12 % of the block's total fees,
-/// taken beside the 5 % reserve and before the base pool and the committee split, collected per
+/// taken beside the 5 % reserve and the 20 % basic pool, collected per
 /// epoch, and paid to
 /// the first valid proof of that epoch. No proof, no payout: the bounty returns to the reserve
 /// once the epoch's bodies are deleted. Decided 2026-12-13.
@@ -118,6 +174,11 @@ pub const PROVER_SHARE_BPS: u64 = 1_200; // 12 %
 /// The "prover of the day" (drawn from opted-in provers) has this long after its epoch closes
 /// to claim the bounty alone; after it anyone with a valid proof may.
 pub const PROVER_HEAD_START_MS: u64 = 6 * 3_600 * 1_000;
+/// Each epoch proof extends the one before it. When an epoch's bounty has been open this long and
+/// nobody proved it, a later epoch may be proved on its own and start a new run
+/// (`ChainState::may_restart_proofs`): 20 of the 30 days its bodies are kept, which leaves ten to
+/// prove a later epoch before its own bodies go.
+pub const PROOF_RESTART_MS: u64 = 20 * 24 * 3_600 * 1_000;
 /// Share of a validator's stake (and its delegators') moved to the fee reserve on proven
 /// equivocation. Moved, not burned: supply is unchanged.
 pub const SLASH_EQUIVOCATION_BPS: u64 = 5_000; // 50 %

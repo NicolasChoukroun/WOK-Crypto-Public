@@ -576,6 +576,34 @@ fn equivocation_evidence_slashes_into_the_reserve_and_jails() {
 }
 
 #[test]
+fn a_second_proof_of_equivocation_does_not_slash_twice() {
+    let mut chain = Chain::with_validators(4, |_| None);
+    let bad = chain.state.committee[1].id;
+    let key = chain.key_of(&bad);
+    let vote = |h: u64, blk: &[u8]| Vote::sign(&chain.state.genesis_hash, VoteKind::Prevote, h, 1, wok_core::Hash32::of(blk), key).unwrap();
+    let first = DoubleSign { a: vote(5, b"x"), b: vote(5, b"y") };
+    let second = DoubleSign { a: vote(6, b"x"), b: vote(6, b"y") };
+    let stake = chain.state.validators[&bad].stake;
+    let block = chain.build(vec![], vec![first]).unwrap();
+    chain.commit_block(block).unwrap();
+    assert_eq!(chain.state.validators[&bad].stake, Amount(stake.0 / 2));
+    // A second, different equivocation by the same (already jailed) validator is recorded as
+    // punished but moves no further stake: a validator is slashed once.
+    let block = chain.build(vec![], vec![second]).unwrap();
+    chain.commit_block(block).unwrap();
+    assert_eq!(chain.state.validators[&bad].stake, Amount(stake.0 / 2), "no second 50 % cut");
+    assert_eq!(chain.state.supply_now(), chain.state.total_supply);
+}
+
+#[test]
+fn decode_limited_refuses_a_document_over_its_limit() {
+    let chain = Chain::new();
+    let bytes = bincode::serialize(&chain.state).unwrap();
+    assert!(ChainState::decode_limited(&bytes, bytes.len() as u64).is_ok());
+    assert!(ChainState::decode_limited(&bytes, bytes.len() as u64 - 1).is_err(), "one byte over the limit");
+}
+
+#[test]
 fn the_share_of_votes_of_a_labelled_entity_is_published() {
     // 7 equal validators, 5 of them "founder": the figure says that it finalises alone.
     let chain = Chain::with_validators(7, |i| if i < 5 { Some("founder".into()) } else { None });
@@ -721,21 +749,25 @@ fn a_block_with_a_conflicting_pair_is_refused_but_each_alone_is_fine() {
 
 /// Fees of one epoch: the committee is paid every block, the base pool once at the epoch's end
 /// to every active stake, delegators included, pro rata to plain stake.
-/// The committee share goes only to seats that proved liveness in the epoch (the heartbeat, in
-/// consensus state — a certificate cannot be used: the STARK excludes QCs). A seat that is drawn
-/// but stays offline earns nothing from this block; its share goes to the members that are running.
+/// The committee share goes only to seats that proved liveness in the epoch before (the heartbeat,
+/// in consensus state — a certificate cannot be used: the STARK excludes QCs). That set is fixed
+/// when the epoch starts, so a block producer cannot narrow it inside the epoch. A seat that is
+/// drawn but stayed offline earns nothing from this block; its share goes to the members running.
 #[test]
 fn committee_fees_skip_a_member_that_did_not_heartbeat() {
     let mut chain = Chain::with_validators(4, |_| None);
     let ids: Vec<[u8; 32]> = chain.state.committee.iter().map(|m| m.id).collect();
     assert_eq!(ids.len(), 4);
-    // A new epoch in which the fourth member has not sent its heartbeat.
-    chain.state.epoch = 1;
+    // A new epoch whose paid set was fixed from the liveness proved in the epoch before: the
+    // fourth member sent no heartbeat then.
+    chain.state.epoch = 2;
     for (i, id) in ids.iter().enumerate() {
         if let Some(v) = chain.state.validators.get_mut(id) {
             v.active_epoch = if i == 3 { 0 } else { 1 };
         }
     }
+    chain.state.open_epoch_active();
+    assert_eq!(chain.state.epoch_active.len(), 3);
     let before: Vec<u64> = ids.iter().map(|id| chain.state.validators[id].stake.0).collect();
     chain.send(&faucet(), addr(&user(2), AddressKind::Direct), Amount::from_wok(100), false).unwrap();
     let after: Vec<u64> = ids.iter().map(|id| chain.state.validators[id].stake.0).collect();
@@ -744,63 +776,31 @@ fn committee_fees_skip_a_member_that_did_not_heartbeat() {
     assert_eq!(chain.state.supply_now(), chain.state.total_supply, "the split creates nothing");
 }
 
+/// A heartbeat is what a seat is paid for, once per epoch and only with the validator's own key.
+/// It earns nothing from the basic pool, which belongs to the wallets that attest
+/// (`tests/participation.rs`) and waits while there are none.
 #[test]
-fn the_base_pool_pays_every_active_staker_at_the_end_of_the_epoch() {
-    let mut chain = Chain::with_validators(4, |_| None);
-    // A small holder delegates 1 000 WOK to a validator that may never sit on the committee.
-    let small = user(9);
-    let small_addr = addr(&small, AddressKind::Direct);
-    chain.send(&faucet(), small_addr, Amount::from_wok(2_000), false).unwrap();
-    let v = *chain.state.validators.keys().next().unwrap();
-    let tx = wallet::build_stake(&chain.state, &small, &small_addr, v, Amount::from_wok(1_000), chain.state.height, chain.now).unwrap();
-    chain.commit(vec![tx]).unwrap();
-    for i in 0..5 {
-        chain.send(&faucet(), addr(&user(20 + i), AddressKind::Direct), Amount::from_wok(3_000), false).unwrap();
-    }
-    assert!(chain.state.base_pool > Amount::ZERO, "30 % of the validators' share waits in the base pool");
-    let held_before = holdings(&chain.state, &small_addr);
-    chain.now += consensus::EPOCH_MAX_MS;
-    chain.commit(vec![]).unwrap();
-    assert_eq!(chain.state.epoch, 1);
-    assert!(chain.state.base_pool.0 < 1_000, "only rounding dust is left");
-    assert!(holdings(&chain.state, &small_addr) > held_before, "a delegator earns its base share (restaked)");
-    let tagged = chain.state.records.values().any(|r| r.to == Some(small_addr) && r.class == wok_core::state::RecordClass::BaseFee);
-    assert!(tagged, "the payout is tagged as a fee");
-    assert_eq!(chain.state.supply_now(), chain.state.total_supply);
-}
-
-#[test]
-fn an_inactive_validator_shares_no_base_pool_until_it_sends_a_heartbeat() {
+fn a_heartbeat_is_single_use_and_signed_by_its_validator() {
     let mut chain = Chain::with_validators(4, |_| None);
     chain.now += consensus::EPOCH_MAX_MS;
     chain.commit(vec![]).unwrap();
     assert_eq!(chain.state.epoch, 1);
-    // Nobody has sent a heartbeat for epoch 1: fees go to the pool, which waits.
     chain.send(&faucet(), addr(&user(1), AddressKind::Direct), Amount::from_wok(4_000), false).unwrap();
     let pool = chain.state.base_pool;
     assert!(pool > Amount::ZERO);
-    // One validator proves it is alive; a replay is refused.
     let id = chain.ids[2].id();
     let hb = wallet::build_heartbeat(&chain.state, &chain.ids[2]).unwrap();
     chain.commit(vec![hb.clone()]).unwrap();
     assert_eq!(chain.state.validators[&id].active_epoch, 1);
     assert!(chain.state.check_mempool(&hb, chain.now).is_err(), "one heartbeat per epoch");
-    // A heartbeat signed by another key is refused.
     let mut forged = wallet::build_heartbeat(&chain.state, &chain.ids[3]).unwrap();
     if let Some(Action::Heartbeat { validator, .. }) = &mut forged.action {
         *validator = chain.ids[1].id();
     }
     assert!(chain.state.check_mempool(&forged, chain.now).is_err());
-    let reward = chain.state.validators[&id].reward_address;
-    let before = holdings(&chain.state, &reward);
-    let others: Vec<Address> = chain.ids.iter().filter(|k| k.id() != id).map(|k| chain.state.validators[&k.id()].reward_address).collect();
-    let others_before: Vec<u64> = others.iter().map(|a| holdings(&chain.state, a)).collect();
     chain.now += consensus::EPOCH_MAX_MS;
     chain.commit(vec![]).unwrap();
-    assert!(holdings(&chain.state, &reward) >= before + pool.0 - 1_000, "the only active validator takes the pool");
-    for (a, b) in others.iter().zip(others_before) {
-        assert_eq!(holdings(&chain.state, a), b, "silent validators get no base share");
-    }
+    assert_eq!(chain.state.base_pool, pool, "no wallet attested: the pool waits");
     assert_eq!(chain.state.supply_now(), chain.state.total_supply);
 }
 
@@ -1245,6 +1245,149 @@ fn a_stake_paid_action_cannot_be_replayed() {
     assert_eq!(chain.state.stakes[&reward].unbonding.len(), 2);
 }
 
+/// `n` coins of 1 WOK paid out by the chain itself (rewards, finished unbonding), which no limit
+/// refuses. The faucet's coin pays for them, so the supply holds.
+fn paid_by_the_chain(chain: &mut Chain, to: Address, n: usize) {
+    let mut st = chain.state.clone();
+    let mut coin = st.utxos_of(&faucet_addr()).into_iter().max_by_key(|u| u.output.amount).unwrap().clone();
+    coin.output.amount.0 -= n as u64 * UNIT;
+    st.utxos.insert(coin.outpoint, coin.clone());
+    for index in 0..n as u32 {
+        let outpoint = wok_core::OutPoint { txid: wok_core::Hash32::of(&[chain.now.to_le_bytes(), (st.utxos.len() as u64).to_le_bytes()].concat()), index };
+        st.utxos.insert(outpoint, wok_core::Utxo { outpoint, output: Output::immediate(to, Amount(UNIT)), ..coin.clone() });
+    }
+    st.rebuild_trees();
+    chain.state = st;
+}
+
+/// An address takes 64 coins and no more. Its owner merges and it can be paid again.
+#[test]
+fn an_address_holds_64_coins_at_most() {
+    const K: usize = consensus::MAX_UTXOS_PER_ADDRESS;
+    let mut chain = Chain::new();
+    let k = user(70);
+    let a = addr(&k, AddressKind::Escrow);
+    let pay = |chain: &Chain, n: usize| {
+        let mut tx = chain.raw(TxKind::Transfer, vec![Output::immediate(a, Amount(UNIT)); n], None);
+        tx.sign_spend(&faucet()).unwrap();
+        tx
+    };
+    // In one transaction or over several.
+    let tx = pay(&chain, K + 1);
+    assert_eq!(chain.state.check_mempool(&tx, chain.now).unwrap_err(), Error::AddressFull);
+    let tx = pay(&chain, K);
+    chain.commit(vec![tx]).unwrap();
+    assert_eq!(chain.state.outputs_held(&a, chain.now), K);
+    assert!(!chain.state.can_receive(&a, 1, false, chain.now));
+    for n in [1, 2] {
+        let tx = pay(&chain, n);
+        assert_eq!(chain.state.check_mempool(&tx, chain.now).unwrap_err(), Error::AddressFull);
+        assert!(chain.build(vec![tx], vec![]).is_err(), "a block with it is refused");
+    }
+    // An escrowed payment has its own room.
+    chain.send(&faucet(), a, Amount::from_wok(1), true).unwrap();
+    // A rotation to a full address is refused too.
+    let b = user(71);
+    chain.send(&faucet(), addr(&b, AddressKind::Direct), Amount::from_wok(1), false).unwrap();
+    let moved = wallet::build_rotate(&chain.state, &b, &addr(&b, AddressKind::Direct), &a, chain.state.height, chain.now).unwrap();
+    assert_eq!(chain.state.check_mempool(&moved[0], chain.now).unwrap_err(), Error::AddressFull);
+    // Full is not over-full: it spends as before, and one merge makes room.
+    let tx = build_transfer(&chain.state, &k, &a, &faucet_addr(), Amount(UNIT / 2), false, None, chain.state.height, chain.now).unwrap();
+    assert_eq!(tx.inputs.len(), 1);
+    chain.commit(vec![tx]).unwrap();
+    let merge = wallet::build_consolidate(&chain.state, &k, &a, chain.state.height, chain.now).unwrap();
+    chain.commit(merge).unwrap();
+    assert_eq!((chain.state.outputs_held(&a, chain.now), chain.state.escrows_pending(&a, chain.now)), (1, 1));
+    chain.send(&faucet(), a, Amount::from_wok(1), false).unwrap();
+    assert_eq!(chain.state.supply_now(), chain.state.total_supply);
+}
+
+/// Escrowed dust cannot be merged for an hour, so it must not keep an address from being paid or from
+/// merging. It stays bounded when it matures, however many hours it goes on.
+#[test]
+fn escrowed_dust_does_not_lock_an_address() {
+    const K: usize = consensus::MAX_UTXOS_PER_ADDRESS;
+    let mut chain = Chain::new();
+    let k = user(80);
+    let v = addr(&k, AddressKind::Escrow);
+    let dust = |chain: &Chain, n: usize| {
+        let o = Output { release: Release::Escrowed { unlock_time_ms: 0 }, from: Some(faucet_addr()), ..Output::immediate(v, Amount(UNIT)) };
+        let mut tx = chain.raw(TxKind::Transfer, vec![o; n], None);
+        tx.sign_spend(&faucet()).unwrap();
+        tx
+    };
+    let held = |chain: &Chain| (chain.state.outputs_held(&v, chain.now), chain.state.escrows_pending(&v, chain.now));
+    let tx = dust(&chain, K + 1);
+    assert_eq!(chain.state.check_mempool(&tx, chain.now).unwrap_err(), Error::AddressFull);
+    let tx = dust(&chain, K);
+    chain.commit(vec![tx]).unwrap();
+    assert_eq!(held(&chain), (0, K));
+    assert!(!chain.state.can_receive(&v, 1, true, chain.now) && chain.state.can_receive(&v, K, false, chain.now));
+    // Ordinary payments arrive, and the owner merges and spends them.
+    for _ in 0..2 {
+        chain.send(&faucet(), v, Amount::from_wok(5), false).unwrap();
+    }
+    let merge = wallet::build_consolidate(&chain.state, &k, &v, chain.state.height, chain.now).unwrap();
+    chain.commit(merge).unwrap();
+    assert_eq!(held(&chain), (1, K));
+    // A rotation to it works too.
+    let b = user(81);
+    chain.send(&faucet(), addr(&b, AddressKind::Direct), Amount::from_wok(1), false).unwrap();
+    let moved = wallet::build_rotate(&chain.state, &b, &addr(&b, AddressKind::Direct), &v, chain.state.height, chain.now).unwrap();
+    chain.commit(moved).unwrap();
+    assert_eq!(held(&chain), (2, K));
+    // An hour later the dust is ordinary; another round fits once, and then no more until a merge.
+    chain.now += consensus::ESCROW_SECS * 1_000;
+    let tx = dust(&chain, K - 2);
+    chain.commit(vec![tx]).unwrap();
+    assert_eq!(held(&chain), (K + 2, K - 2));
+    let tx = dust(&chain, 1);
+    assert_eq!(chain.state.check_mempool(&tx, chain.now).unwrap_err(), Error::AddressFull);
+    chain.now += consensus::ESCROW_SECS * 1_000;
+    let tx = dust(&chain, 1);
+    assert_eq!(chain.state.check_mempool(&tx, chain.now).unwrap_err(), Error::AddressFull, "two rounds are all there is room for");
+    let merge = wallet::build_consolidate(&chain.state, &k, &v, chain.state.height, chain.now).unwrap();
+    chain.commit(merge).unwrap();
+    assert_eq!(held(&chain), (1, 0));
+    assert_eq!(chain.state.supply_now(), chain.state.total_supply);
+}
+
+/// What the chain pays can pass the limit. The next spend brings the address back, and the limit
+/// never keeps an owner from their coins.
+#[test]
+fn a_spend_from_an_over_full_address_merges() {
+    const K: usize = consensus::MAX_UTXOS_PER_ADDRESS;
+    let mut chain = Chain::new();
+    let k = user(72);
+    let a = addr(&k, AddressKind::Direct);
+    // Nobody splits a coin past the limit, not even for themselves.
+    let f = faucet_addr();
+    let mut split = chain.raw(TxKind::Transfer, vec![Output::immediate(f, Amount(UNIT)); K + 1], None);
+    split.sign_spend(&faucet()).unwrap();
+    assert_eq!(chain.state.check_mempool(&split, chain.now).unwrap_err(), Error::MustMerge);
+    paid_by_the_chain(&mut chain, a, K + 6);
+    let spend = |chain: &Chain| build_transfer(&chain.state, &k, &a, &faucet_addr(), Amount(UNIT / 2), false, None, chain.state.height, chain.now).unwrap();
+    let tx = spend(&chain);
+    assert_eq!(tx.inputs.len(), 7, "the wallet adds the coins it has to");
+    let mut few = tx.clone();
+    few.inputs.pop();
+    few.outputs.last_mut().unwrap().amount.0 -= UNIT;
+    few.sign_spend(&k).unwrap();
+    assert_eq!(chain.state.check_mempool(&few, chain.now).unwrap_err(), Error::MustMerge);
+    chain.commit(vec![tx]).unwrap();
+    assert_eq!(chain.state.outputs_held(&a, chain.now), K);
+    // More coins than one transaction can take: the most it can, for one back.
+    paid_by_the_chain(&mut chain, a, 400);
+    let tx = spend(&chain);
+    assert_eq!(tx.inputs.len(), consensus::MAX_INPUTS);
+    chain.commit(vec![tx]).unwrap();
+    assert_eq!(chain.state.outputs_held(&a, chain.now), K + 400 - consensus::MAX_INPUTS + 1);
+    let tx = spend(&chain);
+    chain.commit(vec![tx]).unwrap();
+    assert_eq!(chain.state.outputs_held(&a, chain.now), K);
+    assert_eq!(chain.state.supply_now(), chain.state.total_supply);
+}
+
 /// The way out after a compromise must work for an address that holds more coins than one
 /// transaction can take, and must not be blocked by a coin that arrives meanwhile.
 #[test]
@@ -1252,26 +1395,14 @@ fn rotation_copes_with_many_coins_and_late_arrivals() {
     let mut chain = Chain::new();
     let old = user(60);
     let a = addr(&old, AddressKind::Direct);
-    let outputs = |n: usize| vec![Output::immediate(a, Amount(UNIT)); n];
-    for _ in 0..2 {
-        let mut tx = chain.raw(TxKind::Transfer, outputs(200), None);
-        tx.outputs.push(Output::immediate(faucet_addr(), Amount::from_wok(800_000_000)));
-        tx.sign_spend(&faucet()).unwrap();
-        if chain.state.check_mempool(&tx, chain.now).is_err() {
-            // The change is whatever is left of the faucet's coin.
-            let coin = chain.state.utxos_of(&faucet_addr())[0].output.amount.0;
-            tx.outputs.last_mut().unwrap().amount = Amount(coin - 200 * UNIT - tx.fee.0);
-            tx.sign_spend(&faucet()).unwrap();
-        }
-        chain.commit(vec![tx]).unwrap();
-    }
+    paid_by_the_chain(&mut chain, a, 400);
     let held = chain.state.utxos_of(&a).len();
     assert!(held > consensus::MAX_INPUTS, "{held}");
     let fresh = addr(&user(61), AddressKind::Direct);
     let both = wallet::build_rotate(&chain.state, &old, &a, &fresh, chain.state.height, chain.now).unwrap();
     assert_eq!(both.len(), 2);
     // A late coin does not invalidate the waiting rotation.
-    chain.send(&faucet(), a, Amount::from_wok(1), false).unwrap();
+    paid_by_the_chain(&mut chain, a, 1);
     chain.commit(both).unwrap();
     assert!(chain.state.policy(&a).frozen);
     assert_eq!(chain.state.balance(&a).0, Amount::from_wok(1), "only the late coin is left");
@@ -1519,4 +1650,38 @@ fn untrust_names_an_address_of_this_network_only() {
     let here = addr(&user(80), AddressKind::Direct);
     let tx = wallet::build_untrust(&chain.state, &faucet(), &faucet_addr(), &here, chain.state.height, chain.now).unwrap();
     assert!(chain.state.validate(&tx, chain.state.height + 1, chain.now).is_ok());
+}
+
+/// A payment to the sender's own address is change for consensus: no threshold check, fee on
+/// size only. The wallet's builder prices and allows it the same way (consolidation relies on it).
+#[test]
+fn a_self_send_is_change_for_the_wallet_too() {
+    let mut chain = Chain::new();
+    let from = faucet_addr();
+    let amount = Amount::from_wok(100_000);
+    let before = chain.state.balance(&from).0;
+    let tx = wallet::build_transfer(&chain.state, &faucet(), &from, &from, amount, false, None, chain.state.height, chain.now).unwrap();
+    assert_eq!(tx.fee, consensus::MIN_FEE, "a self-send is charged on size only");
+    chain.commit(vec![tx]).unwrap();
+    assert_eq!(chain.state.balance(&from).0, Amount(before.0 - consensus::MIN_FEE.0), "the coins stay, only the fee leaves");
+}
+
+/// Consolidation: many small outputs at one address become one, at the minimum fee.
+#[test]
+fn consolidation_merges_an_addresses_coins_back_into_one() {
+    let mut chain = Chain::new();
+    let k = user(70);
+    let a = addr(&k, AddressKind::Direct);
+    for _ in 0..5 {
+        chain.send(&faucet(), a, Amount::from_wok(10), false).unwrap();
+    }
+    assert_eq!(chain.state.utxos_of(&a).len(), 5);
+    let before = chain.state.balance(&a).0;
+    let txs = wallet::build_consolidate(&chain.state, &k, &a, chain.state.height, chain.now).unwrap();
+    assert_eq!(txs.len(), 1);
+    assert_eq!(txs[0].fee, consensus::MIN_FEE);
+    chain.commit(txs).unwrap();
+    assert_eq!(chain.state.utxos_of(&a).len(), 1, "five coins, one output");
+    assert_eq!(chain.state.balance(&a).0, Amount(before.0 - consensus::MIN_FEE.0));
+    assert_eq!(chain.state.supply_now(), chain.state.total_supply);
 }

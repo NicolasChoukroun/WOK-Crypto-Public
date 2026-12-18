@@ -22,6 +22,7 @@ pub mod hash;
 pub mod keys;
 pub mod memo;
 pub mod mnemonic;
+pub mod participation;
 pub mod sparse;
 pub mod state;
 pub mod state_hash;
@@ -39,7 +40,8 @@ pub use mnemonic::SeedPhrase;
 pub use state::{ChainState, CommitteeMember, KeyPolicy, OutPoint, TxRecord, Utxo};
 pub use tx::{Action, FeeSource, Input, Output, Release, Tx, TxKind};
 
-/// The consensus protocol this release runs. The chain starts on protocol 1. Every later hard fork
+/// The consensus protocol this release runs. The chain starts on protocol 3
+/// (1 and 2 ran only on test networks, before one proof covered the chain from genesis). Every later hard fork
 /// raises it by one, and it is written as the version of every header and transaction this
 /// release produces (and announced at the handshake). How a fork rolls out, for every fork:
 ///
@@ -58,7 +60,7 @@ pub use tx::{Action, FeeSource, Input, Output, Release, Tx, TxKind};
 ///   never enough.
 /// - The fork is complete one body window (30 days) later, when no node holds a transaction of
 ///   the older protocol any more (archive nodes drop them too); wallets count down to it.
-pub const PROTOCOL: u16 = 1;
+pub const PROTOCOL: u16 = 3;
 /// Main network id, mixed into every address and every signed message.
 pub const NETWORK_MAIN: u8 = 1;
 /// Test network id. Wallets on a different id can never talk to the main network by accident.
@@ -72,13 +74,15 @@ pub const CTX_TX: &[u8] = b"WOK-TX-v1";
 pub const CTX_ATTEST: &[u8] = b"WOK-ATTEST-v1";
 pub const CTX_PEER: &[u8] = b"WOK-PEER-v1";
 
-/// A link the shell may hand to the operating system: http, https or mailto, at most 2 KiB, with
-/// no whitespace or control character. The shell opens it with an argument-only API (never a
-/// shell), but the shape is checked here so the rule is testable without a desktop toolchain.
+/// A link the shell may hand to the operating system: http, https or mailto, at most 2 KiB, made
+/// only of characters an RFC 3986 URI may contain. Whitespace, control characters, quotes and
+/// backslashes are never part of a link and are refused here: the Windows opener (rundll32) does
+/// not follow Rust's argument quoting, so a quote must never reach it. The shape is checked here
+/// so the rule is testable without a desktop toolchain.
 pub fn safe_link(url: &str) -> bool {
     (url.starts_with("https://") || url.starts_with("http://") || url.starts_with("mailto:"))
         && url.len() <= 2_048
-        && !url.chars().any(|c| c.is_control() || c.is_whitespace())
+        && url.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._~:/?#[]@!$&()*+,;=%".contains(&b))
 }
 
 #[cfg(test)]
@@ -90,12 +94,15 @@ mod link_tests {
         assert!(safe_link("https://wok-os.com/whitepaper"));
         assert!(safe_link("http://127.0.0.1:9780/v1/info"));
         assert!(safe_link("mailto:hello@wok-os.com"));
-        // Shell metacharacters are not rejected by themselves (no shell is used), but whitespace
-        // and control characters are, and so is a non-web scheme.
+        assert!(safe_link("https://example.com/path?q=1&x=%20#top"));
+        // A non-web scheme, whitespace, control characters, quotes and backslashes are refused.
         assert!(!safe_link("javascript:alert(1)"));
         assert!(!safe_link("file:///C:/Windows/System32/calc.exe"));
         assert!(!safe_link("https://example.com/&calc.exe\n"));
         assert!(!safe_link("https://example.com/a b"));
+        assert!(!safe_link("https://example.com/\"quoted\""));
+        assert!(!safe_link("https://example.com/a\\b"));
+        assert!(!safe_link("https://example.com/a'b"));
         assert!(!safe_link(&format!("https://example.com/{}", "a".repeat(3_000))));
     }
 }

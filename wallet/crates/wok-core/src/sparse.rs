@@ -159,6 +159,88 @@ impl SparseTree {
     }
 }
 
+/// One branch on the way from a leaf to the root: where it splits, and the digest of the side the
+/// leaf is not on.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Step {
+    pub depth: u16,
+    pub sibling: Hash32,
+}
+
+/// The branches above a leaf, the nearest first: what it takes to recompute the root from it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Proof {
+    pub steps: Vec<Step>,
+}
+
+/// Proof that no leaf has a key: the leaf that stands where it would be. The bits of a key lead to
+/// one place in the tree, so if another key is found there, following the same bits, it is absent.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Absence {
+    /// The other leaf, key and value; `None` when the tree is empty.
+    pub other: Option<([u8; 32], Hash32)>,
+    pub proof: Proof,
+}
+
+impl SparseTree {
+    /// The leaf that the bits of `key` lead to, and the branches above it.
+    fn find(&self, key: &[u8; 32]) -> Option<([u8; 32], Hash32, Proof)> {
+        let mut steps = Vec::new();
+        let mut node = &self.root;
+        loop {
+            match node {
+                Node::Empty => return None,
+                Node::Leaf { key, value, .. } => {
+                    steps.reverse();
+                    return Some((*key, *value, Proof { steps }));
+                }
+                Node::Branch { depth, left, right, .. } => {
+                    let (next, other) = if bit(key, *depth) == 0 { (left, right) } else { (right, left) };
+                    steps.push(Step { depth: *depth, sibling: other.hash() });
+                    node = next;
+                }
+            }
+        }
+    }
+
+    /// Proof that the tree holds a leaf at `key`, for [`verify_inclusion`]. `None` if it does not.
+    pub fn prove(&self, key: &[u8; 32]) -> Option<Proof> {
+        self.find(key).filter(|(k, _, _)| k == key).map(|(_, _, proof)| proof)
+    }
+
+    /// Proof that the tree holds no leaf at `key`, for [`verify_absence`]. `None` if it does.
+    pub fn prove_absent(&self, key: &[u8; 32]) -> Option<Absence> {
+        match self.find(key) {
+            None => Some(Absence { other: None, proof: Proof::default() }),
+            Some((k, _, _)) if k == *key => None,
+            Some((k, value, proof)) => Some(Absence { other: Some((k, value)), proof }),
+        }
+    }
+}
+
+/// Does the tree with this root hold `value` at `key`?
+pub fn verify_inclusion(root: &Hash32, key: &[u8; 32], value: &Hash32, proof: &Proof) -> bool {
+    let mut hash = leaf_hash(key, value);
+    // The tree splits on deeper bits further down, so depths fall on the way up.
+    let mut below = 256;
+    for s in &proof.steps {
+        if s.depth >= below {
+            return false;
+        }
+        below = s.depth;
+        hash = if bit(key, s.depth) == 0 { branch_hash(s.depth, &hash, &s.sibling) } else { branch_hash(s.depth, &s.sibling, &hash) };
+    }
+    hash == *root
+}
+
+/// Does the tree with this root hold nothing at `key`?
+pub fn verify_absence(root: &Hash32, key: &[u8; 32], absence: &Absence) -> bool {
+    let Some((other, value)) = &absence.other else { return *root == Hash32::ZERO };
+    other != key
+        && verify_inclusion(root, other, value, &absence.proof)
+        && absence.proof.steps.iter().all(|s| bit(key, s.depth) == bit(other, s.depth))
+}
+
 /// One change: the key, and its new value or `None` to remove it.
 type Change = ([u8; 32], Option<Hash32>);
 
@@ -279,6 +361,67 @@ mod tests {
 
     fn value(n: u64) -> Hash32 {
         Hash32::tagged(b"wok/test-value", &[&n.to_le_bytes()])
+    }
+
+    /// Every leaf of trees of many shapes can be proved against the independent reference, and no
+    /// other value, key, root or path passes.
+    #[test]
+    fn inclusion_proofs_agree_with_the_reference_root() {
+        for n in [1u64, 2, 3, 7, 64, 300] {
+            let mut pairs: Vec<_> = (0..n).map(|i| (key(i), value(i))).collect();
+            // Neighbours that differ in the last bit only: the deepest path there is.
+            let mut close = key(0);
+            close[31] ^= 1;
+            pairs.push((close, value(1_000)));
+            let root = reference_root(&pairs);
+            let tree = SparseTree::from_pairs(pairs.clone());
+            for (k, v) in &pairs {
+                let proof = tree.prove(k).unwrap();
+                assert!(verify_inclusion(&root, k, v, &proof));
+                assert!(tree.prove_absent(k).is_none());
+                assert!(!verify_inclusion(&root, k, &value(999_999), &proof), "another value");
+                assert!(!verify_inclusion(&value(0), k, v, &proof), "another root");
+                for i in 0..proof.steps.len() {
+                    let mut p = proof.clone();
+                    p.steps[i].sibling.0[0] ^= 1;
+                    assert!(!verify_inclusion(&root, k, v, &p));
+                    let mut p = proof.clone();
+                    p.steps[i].depth ^= 1;
+                    assert!(!verify_inclusion(&root, k, v, &p));
+                    let mut p = proof.clone();
+                    p.steps.remove(i);
+                    assert!(!verify_inclusion(&root, k, v, &p));
+                }
+                let mut p = proof.clone();
+                p.steps.push(Step { depth: 300, sibling: value(1) });
+                assert!(!verify_inclusion(&root, k, v, &p), "a depth past the key is refused, not read");
+            }
+        }
+    }
+
+    #[test]
+    fn absence_is_proved_by_the_leaf_in_the_way() {
+        let empty = SparseTree::new();
+        let nothing = empty.prove_absent(&key(1)).unwrap();
+        assert!(empty.prove(&key(1)).is_none());
+        assert!(verify_absence(&Hash32::ZERO, &key(1), &nothing));
+        for n in [1u64, 2, 5, 200] {
+            let pairs: Vec<_> = (0..n).map(|i| (key(i), value(i))).collect();
+            let root = reference_root(&pairs);
+            let tree = SparseTree::from_pairs(pairs);
+            assert!(!verify_absence(&root, &key(1_000), &nothing), "this tree is not empty");
+            for i in n..n + 200 {
+                assert!(tree.prove(&key(i)).is_none());
+                let gone = tree.prove_absent(&key(i)).unwrap();
+                assert!(verify_absence(&root, &key(i), &gone));
+                // A key that is there cannot be denied, with this proof or any leaf's own.
+                for j in 0..n {
+                    assert!(!verify_absence(&root, &key(j), &gone));
+                    let (k, v, proof) = tree.find(&key(i)).unwrap();
+                    assert!(!verify_absence(&root, &key(j), &Absence { other: Some((k, v)), proof }) );
+                }
+            }
+        }
     }
 
     #[test]

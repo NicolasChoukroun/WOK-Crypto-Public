@@ -24,6 +24,7 @@ use crate::error::{Error, Result};
 use crate::hash::Hash32;
 use crate::state_hash;
 use crate::keys::{verify_with, PublicKeyBundle};
+use crate::participation::{leads_to, participant_id, EpochPayout, Participant, PARTICIPATION};
 use crate::tx::{Action, FeeSource, Output, Release, Tx, TxKind};
 use crate::CTX_TX;
 
@@ -41,6 +42,10 @@ pub struct Utxo {
     pub output: Output,
     pub created_height: u64,
     pub created_ms: u64,
+}
+
+fn is_pending_escrow(u: &Utxo, now_ms: u64) -> bool {
+    matches!(u.output.release, Release::Escrowed { unlock_time_ms } if now_ms < unlock_time_ms)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -242,6 +247,10 @@ pub struct Stake {
     /// carry this number, so none can be replayed. A record that has counted is never dropped.
     #[serde(default)]
     pub nonce: u64,
+    /// Fee rewards taken liquid that are still under `MIN_LIQUID_PAYOUT`. They are paid in one output
+    /// when they reach it, or with the last of the stake.
+    #[serde(default)]
+    pub owed: Amount,
 }
 
 impl Stake {
@@ -313,7 +322,7 @@ pub enum RecordClass {
     Tx,
     /// A committee member's share of one block's fees.
     Fee,
-    /// A share of the epoch's base pool.
+    /// A wallet's share of an epoch's basic pool, for attesting in it.
     BaseFee,
     /// An epoch STARK bounty paid to its prover.
     ProverFee,
@@ -360,9 +369,13 @@ pub enum StakeOp {
     SetCompound(bool),
     Heartbeat { validator: [u8; 32], epoch: u64 },
     ProverOptIn(bool),
-    ProofReward { epoch: u64, to: Address },
+    ProofReward { epoch: u64, to: Address, proven_from: u64, origin: Hash32 },
     Admit { validator: [u8; 32], on: bool },
     OpenRegistration,
+    /// The wallets a batch really adds (those already enrolled are skipped), and who vouched.
+    Join { witness: [u8; 32], entries: Vec<crate::tx::JoinEntry> },
+    Attest { id: [u8; 32], epoch: u64, reveal: Hash32 },
+    Activate { validator: [u8; 32], amount: Amount },
 }
 
 /// What a validated transaction will do. Validation produces the plan and touches nothing; apply
@@ -423,7 +436,7 @@ pub struct AddressInfo {
     pub error: Option<String>,
 }
 
-/// The four set commitments: outputs, per-address policy, validators and delegations.
+/// The set commitments: outputs, per-address policy, validators, delegations and participants.
 ///
 /// Each is a keyed sparse Merkle tree ([`crate::sparse`]) rather than a hash over the map in order,
 /// so a block that touches three outputs costs three paths, not a pass over the whole state.
@@ -433,6 +446,8 @@ pub struct StateTrees {
     pub policy: crate::sparse::SparseTree,
     pub validator: crate::sparse::SparseTree,
     pub stake: crate::sparse::SparseTree,
+    /// The enrolled wallets. Its root is part of `globals_root`, so the header keeps five roots.
+    pub participant: crate::sparse::SparseTree,
 }
 
 /// Keys and leaf digests. Each leaf commits to its full encoded record, exactly as the old
@@ -463,9 +478,15 @@ pub fn stake_key(a: &Address) -> [u8; 32] {
 pub fn stake_leaf(a: &Address, s: &Stake) -> Hash32 {
     state_hash::leaf(b"wok/stake/v1", &bincode::serialize(&(a, s)).expect("stake"))
 }
+/// With more wallets than this taking part, a node keeps records of its own basic rewards only.
+pub const BASIC_RECORDS_MAX: usize = 5_000;
+
+pub fn participant_leaf(p: &Participant) -> Hash32 {
+    state_hash::leaf(b"wok/participant/v1", &bincode::serialize(p).expect("participant"))
+}
 
 impl StateTrees {
-    /// Build all four from the maps. Used for genesis, for a state that predates the trees, and by
+    /// Build all of them from the maps. Used for genesis, for a state that predates the trees, and by
     /// the debug check that keeps the incremental updates honest.
     pub fn rebuild(state: &ChainState) -> Self {
         StateTrees {
@@ -481,11 +502,14 @@ impl StateTrees {
             stake: crate::sparse::SparseTree::from_pairs(
                 state.stakes.iter().map(|(a, s)| (stake_key(a), stake_leaf(a, s))),
             ),
+            participant: crate::sparse::SparseTree::from_pairs(
+                state.participants.iter().map(|(id, p)| (*id, participant_leaf(p))),
+            ),
         }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.utxo.is_empty() && self.policy.is_empty() && self.validator.is_empty() && self.stake.is_empty()
+        self.utxo.is_empty() && self.policy.is_empty() && self.validator.is_empty() && self.stake.is_empty() && self.participant.is_empty()
     }
 }
 
@@ -496,6 +520,7 @@ struct Touched {
     policies: BTreeSet<Address>,
     validators: BTreeSet<[u8; 32]>,
     stakes: BTreeSet<Address>,
+    participants: BTreeSet<[u8; 32]>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -538,13 +563,20 @@ pub struct ChainState {
     /// Hash of the first block of the current epoch; mixed into the next epoch's seed.
     pub epoch_first_block: Hash32,
     pub committee: Vec<CommitteeMember>,
+    /// The seats that proved liveness in the epoch before this one, fixed when this epoch began
+    /// (`ChainState::open_epoch_active`). The committee fee split reads this set, never the live
+    /// heartbeats of the current epoch, so a block producer cannot narrow who is paid by leaving
+    /// another seat's heartbeat out of its block. Empty: no seat proved liveness, everyone is paid.
+    #[serde(default)]
+    pub epoch_active: BTreeSet<[u8; 32]>,
     /// Evidence ids already punished, so one equivocation is slashed once.
     pub slashed: BTreeSet<Hash32>,
-    /// The four keyed commitments, maintained incrementally as the state changes. `globals` stays
+    /// The keyed commitments, maintained incrementally as the state changes. `globals` stays
     /// a single leaf (it is a tuple, not a set). Rebuilt from the maps when a state is created or
     /// loaded; `debug_assert_trees` proves the incremental form still equals a rebuild.
     pub trees: StateTrees,
-    /// Fees set aside for the base reward, paid at the end of each epoch to active stake.
+    /// The basic pool: `BASIC_SHARE_BPS` of every fee, divided equally at the end of each epoch
+    /// among the wallets that attested in it (`close_basic_pool`).
     #[serde(default)]
     pub base_pool: Amount,
     // ---- epoch STARK bounty (docs/EPOCH-PROOF.md §5)
@@ -557,6 +589,9 @@ pub struct ChainState {
     /// The header that opened the current epoch (genesis for epoch 0): a bounty's start header.
     #[serde(default)]
     pub epoch_opening: Hash32,
+    /// The run of epochs the next proof must extend.
+    #[serde(default)]
+    pub proof_run: ProofRun,
     /// Addresses volunteering as prover of the day (`Action::ProverOptIn`).
     #[serde(default)]
     pub provers: BTreeSet<Address>,
@@ -575,6 +610,33 @@ pub struct ChainState {
     pub registrar: Option<Address>,
     /// Validator ids admitted and not registered yet.
     pub admitted: BTreeSet<[u8; 32]>,
+    // ---- participation (`crate::participation`)
+    /// Every enrolled wallet, by participant id.
+    pub participants: BTreeMap<[u8; 32], Participant>,
+    /// Stake held under `PARTICIPATION`, over all addresses: part of the supply.
+    pub participation_stake: Amount,
+    /// Basic rewards allotted to attesters and not credited yet: every open share in `payouts` and
+    /// every `Participant::owed`. Part of the supply.
+    pub participation_ledger: Amount,
+    /// Closed epochs whose shares are not all credited yet.
+    pub payouts: BTreeMap<u64, EpochPayout>,
+    /// Wallets that attested in the current epoch.
+    pub attesters: u64,
+    /// Tickets of every participant now, and when the current epoch began: the draw uses the latter.
+    pub tickets: u64,
+    pub epoch_tickets: u64,
+    /// Wallets each validator enrolled in the current epoch, against its quota.
+    pub joins: BTreeMap<[u8; 32], u64>,
+    /// Length of an epoch (`GenesisSpec::epoch_blocks`, `epoch_ms`).
+    pub epoch_blocks: u64,
+    pub epoch_ms: u64,
+    /// How many participants name each address. Derived from `participants`, never serialised.
+    #[serde(skip)]
+    payees: Option<BTreeMap<Address, u64>>,
+    /// The address this node takes part with, whose basic rewards it always keeps a record of
+    /// (`BASIC_RECORDS_MAX`). Node-local.
+    #[serde(skip)]
+    pub watched: Option<Address>,
     /// Which outputs each address owns. Node-local and rebuilt from `utxos` (`build_index`), never
     /// serialised or committed. Without it the lookups below scan every output.
     #[serde(skip)]
@@ -599,6 +661,19 @@ pub struct ProverBounty {
     pub opened_ms: u64,
     /// Prover of the day: alone entitled to claim during `PROVER_HEAD_START_MS`.
     pub designated: Option<Address>,
+}
+
+/// The epochs one receipt covers so far. Every proof extends the one before it, so consensus pays
+/// only a proof that belongs to this run; anybody could otherwise prove each epoch alone, collect,
+/// and leave the chain without a proof from genesis.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProofRun {
+    /// First epoch of the run: 0 unless a gap ended the first one.
+    pub from: u64,
+    /// Digest of the header that opened it: the genesis header for the first run.
+    pub origin: Hash32,
+    /// First epoch no paid proof covers.
+    pub next: u64,
 }
 
 impl ChainState {
@@ -642,26 +717,41 @@ impl ChainState {
             epoch_seed: Hash32::ZERO,
             epoch_first_block: Hash32::ZERO,
             committee: Vec::new(),
+            epoch_active: BTreeSet::new(),
             slashed: BTreeSet::new(),
             trees: StateTrees::default(),
             base_pool: Amount::ZERO,
             prover_pool: Amount::ZERO,
             prover_bounties: BTreeMap::new(),
             epoch_opening: Hash32::ZERO,
+            proof_run: ProofRun::default(),
             provers: BTreeSet::new(),
             proof_images: BTreeSet::new(),
             protocol: crate::PROTOCOL,
             protocol_since_ms: 0,
             registrar: None,
             admitted: BTreeSet::new(),
+            participants: BTreeMap::new(),
+            participation_stake: Amount::ZERO,
+            participation_ledger: Amount::ZERO,
+            payouts: BTreeMap::new(),
+            attesters: 0,
+            tickets: 0,
+            epoch_tickets: 0,
+            joins: BTreeMap::new(),
+            epoch_blocks: consensus::EPOCH_BLOCKS,
+            epoch_ms: consensus::EPOCH_MAX_MS,
+            payees: None,
+            watched: None,
             by_address: None,
             touched: None,
         }
     }
 
-    /// Build the per-address output index. Call once on a state that was just created or decoded;
-    /// `put_utxo` and `drop_utxo` keep it in step afterwards.
+    /// Build the per-address indexes. Call once on a state that was just created or decoded; the
+    /// put and drop helpers keep them in step afterwards.
     pub fn build_index(&mut self) {
+        self.index_payees();
         let mut index: BTreeMap<Address, BTreeSet<OutPoint>> = BTreeMap::new();
         for u in self.utxos.values() {
             index.entry(u.output.address).or_default().insert(u.outpoint);
@@ -669,9 +759,35 @@ impl ChainState {
         self.by_address = Some(index);
     }
 
+    fn index_payees(&mut self) {
+        let mut payees: BTreeMap<Address, u64> = BTreeMap::new();
+        for p in self.participants.values() {
+            *payees.entry(p.address).or_default() += 1;
+        }
+        self.payees = Some(payees);
+    }
+
     /// Read a serialised state and index it.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         let mut s: ChainState = bincode::deserialize(bytes).map_err(|e| Error::Invalid(format!("state: {e}")))?;
+        s.build_index();
+        Ok(s)
+    }
+
+    /// [`decode`] for bytes that came from a peer: refuse a document larger than `max_bytes` and
+    /// stop the parser at that limit. A snapshot is only as good as its roots, which cannot be
+    /// checked until it is decoded, so the parser itself is bounded before anything is trusted.
+    pub fn decode_limited(bytes: &[u8], max_bytes: u64) -> Result<Self> {
+        use bincode::Options;
+        if bytes.len() as u64 > max_bytes {
+            return Err(Error::Invalid(format!("state: {} bytes is over the limit", bytes.len())));
+        }
+        let mut s: ChainState = bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .allow_trailing_bytes()
+            .with_limit(max_bytes)
+            .deserialize(bytes)
+            .map_err(|e| Error::Invalid(format!("state: {e}")))?;
         s.build_index();
         Ok(s)
     }
@@ -744,7 +860,8 @@ impl ChainState {
         self.utxos.values().map(|u| u.output.address).collect()
     }
 
-    /// Every coin that exists: unspent outputs, bonded stake, unbonding stake and the reserve. A
+    /// Every coin that exists: unspent outputs, bonded stake, unbonding stake, the reserve and the
+    /// pools and ledgers fees wait in. A
     /// block that changes this number is invalid; genesis is the only source and there is no mint.
     pub fn supply_now(&self) -> Amount {
         let liquid: u128 = self.utxos.values().map(|u| u.output.amount.0 as u128).sum();
@@ -754,14 +871,18 @@ impl ChainState {
             .values()
             .flat_map(|s| s.unbonding.iter().map(|u| u.amount.0 as u128))
             .sum();
+        let owed: u128 = self.stakes.values().map(|s| s.owed.0 as u128).sum();
         let bounties: u128 = self.prover_bounties.values().map(|b| b.amount.0 as u128).sum();
         let delegator_pools: u128 = self.validators.values().map(|v| v.delegator_pool.0 as u128).sum();
         let total = liquid
             + delegator_pools
             + bonded
             + unbonding
+            + owed
             + self.reserve.0 as u128
             + self.base_pool.0 as u128
+            + self.participation_stake.0 as u128
+            + self.participation_ledger.0 as u128
             + self.prover_pool.0 as u128
             + bounties;
         Amount(total.min(u64::MAX as u128) as u64)
@@ -800,11 +921,93 @@ impl ChainState {
         self.utxos_of(address).into_iter().filter(|u| u.output.release.spendable_at(now_ms)).collect()
     }
 
+    /// The outputs of an address that its owner can spend, and so merge: these count against
+    /// `MAX_UTXOS_PER_ADDRESS`.
+    pub fn outputs_held(&self, address: &Address, now_ms: u64) -> usize {
+        self.spendable_of(address, now_ms).len()
+    }
+
+    /// Payments to an address still held in escrow, which have a limit of their own: nobody can merge
+    /// them, so they must not take the room of the others.
+    pub fn escrows_pending(&self, address: &Address, now_ms: u64) -> usize {
+        self.utxos_of(address).iter().filter(|u| is_pending_escrow(u, now_ms)).count()
+    }
+
+    /// May `n` more payments, all escrowed or none, go to this address?
+    pub fn can_receive(&self, address: &Address, n: usize, escrowed: bool, now_ms: u64) -> bool {
+        let held = self.outputs_held(address, now_ms);
+        if escrowed {
+            self.escrow_fits(address, n, held, now_ms)
+        } else {
+            held + n <= consensus::MAX_UTXOS_PER_ADDRESS
+        }
+    }
+
+    /// An escrowed output becomes an ordinary one within the hour. So the two together are limited
+    /// too, or 64 more could come every hour.
+    fn escrow_fits(&self, address: &Address, n: usize, held: usize, now_ms: u64) -> bool {
+        let pending = self.escrows_pending(address, now_ms) + n;
+        pending <= consensus::MAX_UTXOS_PER_ADDRESS && held + pending <= 2 * consensus::MAX_UTXOS_PER_ADDRESS
+    }
+
+    /// How many coins a transaction of `from` that returns `returned` outputs to it has to spend
+    /// for [`Self::check_output_count`] to pass.
+    pub fn must_spend(&self, from: &Address, returned: usize, now_ms: u64) -> usize {
+        let excess = (self.outputs_held(from, now_ms) + returned).saturating_sub(consensus::MAX_UTXOS_PER_ADDRESS);
+        if excess == 0 {
+            return 0;
+        }
+        excess.min(self.spendable_of(from, now_ms).len()).min(MAX_INPUTS)
+    }
+
+    /// The ceiling on unspent outputs per address (`consensus::MAX_UTXOS_PER_ADDRESS`).
+    fn check_output_count(&self, kind: TxKind, sender: &Address, spends: &[OutPoint], created: &[Utxo], now_ms: u64) -> Result<()> {
+        // (ordinary, escrowed) outputs each address gets.
+        let mut added: BTreeMap<Address, (usize, usize)> = BTreeMap::new();
+        for u in created {
+            let (ordinary, escrowed) = added.entry(u.output.address).or_default();
+            *if is_pending_escrow(u, now_ms) { escrowed } else { ordinary } += 1;
+        }
+        for (address, (n, escrowed)) in added {
+            let own = address == *sender;
+            // A reclaim spends outputs of the payee, and taking a payment back is never refused.
+            if own && kind == TxKind::Reclaim {
+                continue;
+            }
+            // Every coin a sender spends counts among the held: only a spendable one can be an input.
+            let spent = if own { spends.len() } else { 0 };
+            let held = (self.outputs_held(&address, now_ms) + n).saturating_sub(spent);
+            if escrowed > 0 && !self.escrow_fits(&address, escrowed, held, now_ms) {
+                return Err(Error::AddressFull);
+            }
+            let within = held <= consensus::MAX_UTXOS_PER_ADDRESS;
+            if n == 0 || within {
+                continue;
+            }
+            if !own {
+                return Err(Error::AddressFull);
+            }
+            let all_it_can = n == 1 && spends.len() >= self.must_spend(&address, n, now_ms);
+            if !all_it_can {
+                return Err(Error::MustMerge);
+            }
+        }
+        Ok(())
+    }
+
     /// Validate without mutating. `now_ms` is the timestamp of the block the transaction would go
     /// into, never the local wall clock: two nodes in different countries must agree.
     pub fn validate(&self, tx: &Tx, height: u64, now_ms: u64) -> Result<SpendPlan> {
+        self.validate_as(tx, height, now_ms, self.protocol)
+    }
+
+    /// [`validate`] as a block written under `protocol` would run it. The only rule that reads the
+    /// chain's protocol is the transaction version, so this is the whole of it: the mempool uses
+    /// it to check a transaction of this release's protocol while the chain is still on the older
+    /// one, without copying the state.
+    pub fn validate_as(&self, tx: &Tx, height: u64, now_ms: u64, protocol: u16) -> Result<SpendPlan> {
         // Only transactions of the chain's protocol: after a fork the older form is refused.
-        if tx.version != self.protocol {
+        if tx.version != protocol {
             return Err(Error::Version(tx.version));
         }
         if tx.network != self.network {
@@ -817,7 +1020,7 @@ impl ChainState {
             return Err(Error::Expired);
         }
         if tx.kind == TxKind::Attest {
-            return self.validate_heartbeat(tx, now_ms);
+            return self.validate_attest(tx);
         }
         if tx.kind == TxKind::Prove {
             return self.validate_proof(tx, now_ms);
@@ -1142,6 +1345,10 @@ impl ChainState {
                         self.check_unstake(&sender, rec, validator, *amount, now_ms)?;
                         stake_op = Some(StakeOp::Unstake { validator: *validator, amount: *amount });
                     }
+                    Action::Activate { validator, amount } => {
+                        self.check_activate(&sender, validator, *amount)?;
+                        stake_op = Some(StakeOp::Activate { validator: *validator, amount: *amount });
+                    }
                     Action::ProverOptIn { on } => {
                         self.check_prover_opt_in(&sender, *on)?;
                         stake_op = Some(StakeOp::ProverOptIn(*on));
@@ -1315,6 +1522,8 @@ impl ChainState {
             });
         }
 
+        self.check_output_count(tx.kind, &sender, &spends, &created, now_ms)?;
+
         Ok(SpendPlan {
             sender,
             spends,
@@ -1330,17 +1539,35 @@ impl ChainState {
         })
     }
 
-    /// A validator heartbeat: no inputs, no outputs, no fee, one per validator per epoch, signed
-    /// by the validator's identity key.
-    fn validate_heartbeat(&self, tx: &Tx, now_ms: u64) -> Result<SpendPlan> {
-        let _ = now_ms;
-        let (validator, epoch, sig) = match &tx.action {
-            Some(Action::Heartbeat { validator, epoch, sig }) => (*validator, *epoch, sig),
-            _ => return Err(Error::Invalid("an attest transaction carries a heartbeat".into())),
-        };
+    /// The free messages of running nodes: a wallet's attestation, a batch of enrolments, a
+    /// validator's heartbeat. No inputs, no outputs, no keys, no fee.
+    fn validate_attest(&self, tx: &Tx) -> Result<SpendPlan> {
         if !tx.inputs.is_empty() || !tx.outputs.is_empty() || !tx.keys.is_empty() || !tx.spend_sig.is_empty() || tx.recovery_sig.is_some() || tx.fee != Amount::ZERO || tx.fee_source != FeeSource::Liquid {
-            return Err(Error::Invalid("a heartbeat has no inputs, no outputs and no fee".into()));
+            return Err(Error::Invalid("an attest transaction has no inputs, no outputs and no fee".into()));
         }
+        let (sender, op) = match &tx.action {
+            Some(Action::Heartbeat { validator, epoch, sig }) => self.validate_heartbeat(tx, *validator, *epoch, sig)?,
+            Some(Action::Attest { id, epoch, checkpoint, reveal }) => self.validate_participation(*id, *epoch, checkpoint, reveal)?,
+            Some(Action::Join { witness, epoch, entries, sig }) => self.validate_join(tx, *witness, *epoch, entries, sig)?,
+            _ => return Err(Error::Invalid("an attest transaction carries an attestation, an enrolment or a heartbeat".into())),
+        };
+        Ok(SpendPlan {
+            sender,
+            spends: Vec::new(),
+            created: Vec::new(),
+            freeze: Vec::new(),
+            policy_updates: Vec::new(),
+            stake_op: Some(op),
+            fee: Amount::ZERO,
+            fee_from_reserve: Amount::ZERO,
+            fee_from_stake: None,
+            input_total: Amount::ZERO,
+            output_total: Amount::ZERO,
+        })
+    }
+
+    /// One heartbeat per validator per epoch, signed by the validator's identity key.
+    fn validate_heartbeat(&self, tx: &Tx, validator: [u8; 32], epoch: u64, sig: &[u8]) -> Result<(Address, StakeOp)> {
         if epoch != self.epoch {
             return Err(Error::Invalid("heartbeat for another epoch".into()));
         }
@@ -1355,19 +1582,116 @@ impl ChainState {
         if !verify_with(&v.pubkey, crate::CTX_ATTEST, &msg, sig) {
             return Err(Error::BadSignature);
         }
-        Ok(SpendPlan {
-            sender: v.reward_address,
-            spends: Vec::new(),
-            created: Vec::new(),
-            freeze: Vec::new(),
-            policy_updates: Vec::new(),
-            stake_op: Some(StakeOp::Heartbeat { validator, epoch }),
-            fee: Amount::ZERO,
-            fee_from_reserve: Amount::ZERO,
-            fee_from_stake: None,
-            input_total: Amount::ZERO,
-            output_total: Amount::ZERO,
-        })
+        Ok((v.reward_address, StakeOp::Heartbeat { validator, epoch }))
+    }
+
+    /// The header that opened the current epoch: what an attestation names. Before the epoch's first
+    /// block that is the head.
+    pub fn epoch_checkpoint(&self) -> Hash32 {
+        if self.epoch_first_block == Hash32::ZERO {
+            self.head
+        } else {
+            self.epoch_opening
+        }
+    }
+
+    /// Is this wallet drawn to attest in the current epoch? Everyone is while there are no more
+    /// tickets than `ATTESTERS_PER_EPOCH`; above that each ticket has the same chance.
+    pub fn is_drawn(&self, id: &[u8; 32], p: &Participant) -> bool {
+        if self.epoch_tickets <= consensus::ATTESTERS_PER_EPOCH {
+            return true;
+        }
+        let t = Hash32::tagged(b"wok/attester-draw/v1", &[&self.epoch_seed.0, id]);
+        let draw = u64::from_le_bytes(t.0[..8].try_into().expect("8 bytes"));
+        (draw as u128) * (self.epoch_tickets as u128) < ((consensus::ATTESTERS_PER_EPOCH * p.tickets) as u128) << 64
+    }
+
+    /// A wallet's attestation: enrolled, past its tenure, drawn, not done yet, on this chain, and
+    /// made by whoever holds its hash chain.
+    fn validate_participation(&self, id: [u8; 32], epoch: u64, checkpoint: &Hash32, reveal: &Hash32) -> Result<(Address, StakeOp)> {
+        if epoch != self.epoch {
+            return Err(Error::Invalid("attestation for another epoch".into()));
+        }
+        let p = self.participants.get(&id).ok_or(Error::Invalid("this wallet is not enrolled".into()))?;
+        if p.since_epoch.saturating_add(consensus::PARTICIPANT_TENURE_EPOCHS) > epoch {
+            return Err(Error::Invalid("this wallet enrolled too recently".into()));
+        }
+        if p.tip_epoch >= epoch {
+            return Err(Error::Invalid("this wallet already attested in this epoch".into()));
+        }
+        if *checkpoint != self.epoch_checkpoint() {
+            return Err(Error::Invalid("the attestation names another chain".into()));
+        }
+        if !self.is_drawn(&id, p) {
+            return Err(Error::Invalid("this wallet was not drawn for this epoch".into()));
+        }
+        if !leads_to(reveal, epoch - p.tip_epoch, &p.tip) {
+            return Err(Error::BadSignature);
+        }
+        Ok((p.address, StakeOp::Attest { id, epoch, reveal: *reveal }))
+    }
+
+    /// How many more wallets `witness` may enrol in this epoch.
+    pub fn join_quota_left(&self, witness: &[u8; 32]) -> u64 {
+        let total: u128 = self.committee.iter().map(|m| m.weight as u128).sum();
+        let Some(m) = self.committee.iter().find(|m| m.id == *witness) else { return 0 };
+        if self.validators.get(witness).map(|v| v.jailed).unwrap_or(true) {
+            return 0;
+        }
+        let quota = (consensus::JOINS_PER_EPOCH as u128 * m.weight as u128 / total.max(1)).max(1) as u64;
+        quota.saturating_sub(self.joins.get(witness).copied().unwrap_or(0))
+    }
+
+    /// A batch of enrolments, signed by a validator in office. Wallets that are already enrolled are
+    /// skipped, so a wallet that asked two validators does not spoil either batch, but a batch must
+    /// add at least one: a copy of an old one cannot eat the quota.
+    fn validate_join(&self, tx: &Tx, witness: [u8; 32], epoch: u64, entries: &[crate::tx::JoinEntry], sig: &[u8]) -> Result<(Address, StakeOp)> {
+        if epoch != self.epoch {
+            return Err(Error::Invalid("enrolment for another epoch".into()));
+        }
+        if entries.is_empty() || entries.len() > consensus::MAX_JOINS_PER_TX {
+            return Err(Error::Invalid("an enrolment batch has the wrong size".into()));
+        }
+        let v = self.validators.get(&witness).ok_or(Error::Invalid("enrolment by an unknown validator".into()))?;
+        let mut seen = BTreeSet::new();
+        let mut fresh = Vec::new();
+        for e in entries {
+            if e.address.network != self.network {
+                return Err(Error::UnknownNetwork(e.address.network));
+            }
+            let id = participant_id(&e.address, &e.tip);
+            if !seen.insert(id) {
+                return Err(Error::Invalid("a wallet is listed twice in one enrolment batch".into()));
+            }
+            if !self.participants.contains_key(&id) {
+                fresh.push(e.clone());
+            }
+        }
+        if fresh.is_empty() {
+            return Err(Error::Invalid("every wallet in this batch is already enrolled".into()));
+        }
+        // The basic pool pays every enrolled wallet the same flat share. One payee address may
+        // therefore name at most MAX_PARTICIPANTS_PER_PAYEE enrolled wallets: without the limit
+        // one address could multiply its share with many ids.
+        let mut per_payee: BTreeMap<Address, u64> = BTreeMap::new();
+        for e in &fresh {
+            let n = per_payee.entry(e.address).or_insert_with(|| self.payee_count(&e.address));
+            *n += 1;
+            if *n > consensus::MAX_PARTICIPANTS_PER_PAYEE {
+                return Err(Error::Invalid(format!(
+                    "at most {} enrolled wallets may name one address",
+                    consensus::MAX_PARTICIPANTS_PER_PAYEE
+                )));
+            }
+        }
+        if fresh.len() as u64 > self.join_quota_left(&witness) {
+            return Err(Error::Invalid("this validator has used its enrolments for this epoch".into()));
+        }
+        let msg = crate::tx::signing_message(&tx.txid());
+        if !verify_with(&v.pubkey, crate::CTX_ATTEST, &msg, sig) {
+            return Err(Error::BadSignature);
+        }
+        Ok((v.reward_address, StakeOp::Join { witness, entries: fresh }))
     }
 
     /// An epoch STARK claiming its bounty: no inputs, outputs, keys or fee. Valid when the bounty
@@ -1394,6 +1718,9 @@ impl ChainState {
         {
             return Err(Error::Invalid("the proof does not join this epoch's headers".into()));
         }
+        if !self.accepts_run(claim, now_ms) {
+            return Err(Error::Invalid("the proof does not extend the chain's proof".into()));
+        }
         if claim.reward_to.network != self.network {
             return Err(Error::UnknownNetwork(claim.reward_to.network));
         }
@@ -1410,13 +1737,44 @@ impl ChainState {
             created: Vec::new(),
             freeze: Vec::new(),
             policy_updates: Vec::new(),
-            stake_op: Some(StakeOp::ProofReward { epoch: claim.epoch, to: claim.reward_to }),
+            stake_op: Some(StakeOp::ProofReward {
+                epoch: claim.epoch,
+                to: claim.reward_to,
+                proven_from: claim.proven_from,
+                origin: claim.origin,
+            }),
             fee: Amount::ZERO,
             fee_from_reserve: Amount::ZERO,
             fee_from_stake: None,
             input_total: Amount::ZERO,
             output_total: Amount::ZERO,
         })
+    }
+
+    /// Does a proof with this claim extend the chain's run of proved epochs, or start a new one
+    /// where that is allowed?
+    pub fn accepts_run(&self, claim: &crate::epoch_proof::EpochClaim, now_ms: u64) -> bool {
+        let run = &self.proof_run;
+        if claim.proven_from == run.from && claim.origin == run.origin {
+            return true;
+        }
+        claim.proven_from == claim.epoch && claim.origin == claim.start_header && self.may_restart_proofs(claim.epoch, now_ms)
+    }
+
+    /// May the proof of `epoch` stand alone and start a new run? Only when the run is stuck: the
+    /// epoch it needs next has had an open bounty for `PROOF_RESTART_MS` and is still unproved, or
+    /// the bounty expired with the epoch's bodies. The epochs skipped stay covered by their
+    /// checkpoints' certificates alone.
+    pub fn may_restart_proofs(&self, epoch: u64, now_ms: u64) -> bool {
+        let next = self.proof_run.next;
+        epoch >= next
+            && epoch > 0
+            && next < self.epoch
+            && match self.prover_bounties.get(&next) {
+                Some(b) => now_ms >= b.opened_ms.saturating_add(consensus::PROOF_RESTART_MS),
+                // Not open: expired, or its first block has not come yet.
+                None => next + 1 < self.epoch || self.epoch_first_block != Hash32::ZERO,
+            }
     }
 
     /// Open the bounty of the epoch closed by `closing_header` (called at the first block of
@@ -1438,6 +1796,9 @@ impl ChainState {
             };
             let amount = std::mem::replace(&mut self.prover_pool, Amount::ZERO);
             self.prover_bounties.insert(closed, ProverBounty { amount, start_header: start, end_header: closing_header, opened_ms: now_ms, designated });
+        } else {
+            // The chain's first block: the header before it is the genesis header.
+            self.proof_run.origin = closing_header;
         }
         self.epoch_opening = closing_header;
     }
@@ -1484,6 +1845,19 @@ impl ChainState {
         // An operator may not leave its own validator under the minimum bond while still bonded:
         // it either keeps the bond or unstakes all of it.
         self.check_self_bond(sender, validator, amount)
+    }
+
+    /// May `sender` move `amount` of its participation stake into a delegation to `validator`?
+    fn check_activate(&self, sender: &Address, validator: &[u8; 32], amount: Amount) -> Result<()> {
+        let held = self.stakes.get(sender).and_then(|r| r.delegations.get(&PARTICIPATION)).copied().unwrap_or(Amount::ZERO);
+        if amount > held || (amount < MIN_UNSTAKE && amount < held) || amount == Amount::ZERO {
+            return Err(Error::Invalid("amount out of range of the participation stake".into()));
+        }
+        match self.validators.get(validator) {
+            None => Err(Error::Invalid("unknown validator".into())),
+            Some(v) if v.jailed => Err(Error::Invalid("this validator was jailed for equivocation".into())),
+            Some(_) => Ok(()),
+        }
     }
 
     /// Refuse to take `amount` from an operator's self-bond if that leaves it above zero but under
@@ -1589,6 +1963,13 @@ impl ChainState {
                 self.check_unstake(address, rec, validator, *amount, now_ms)?;
                 StakeOp::Unstake { validator: *validator, amount: Amount(amount.0 - tx.fee.0) }
             }
+            Action::Activate { validator, amount } if *fee_from == PARTICIPATION => {
+                if *amount <= tx.fee {
+                    return Err(Error::Invalid("the amount does not cover the fee".into()));
+                }
+                self.check_activate(address, validator, *amount)?;
+                StakeOp::Activate { validator: *validator, amount: Amount(amount.0 - tx.fee.0) }
+            }
             Action::SetCompound { on } => {
                 if rec.compound() == *on {
                     return Err(Error::Invalid("restaking is already set this way".into()));
@@ -1627,6 +2008,9 @@ impl ChainState {
         *d = d.checked_sub(fee)?;
         rec.amount = rec.amount.checked_sub(fee)?;
         self.put_stake(sender, rec);
+        if *validator == PARTICIPATION {
+            self.participation_stake = self.participation_stake.checked_sub(fee)?;
+        }
         if let Some(mut v) = self.validators.get(validator).cloned() {
             v.stake = v.stake.checked_sub(fee)?;
             if v.operator == sender {
@@ -1743,6 +2127,12 @@ impl ChainState {
                     return Err(Error::Invalid("unstake amount out of range".into()));
                 }
             }
+            Some(StakeOp::Activate { validator, amount }) => {
+                let held = self.stakes.get(&plan.sender).and_then(|s| s.delegations.get(&PARTICIPATION)).copied().unwrap_or(Amount::ZERO);
+                if *amount > held || !self.validators.contains_key(validator) {
+                    return Err(Error::Invalid("amount out of range of the participation stake".into()));
+                }
+            }
             Some(StakeOp::ProofReward { epoch, .. }) => {
                 if !self.prover_bounties.contains_key(epoch) {
                     return Err(Error::Invalid("bounty already paid".into()));
@@ -1786,11 +2176,13 @@ impl ChainState {
             self.apply_stake_op(plan.sender, op, height, now_ms, &txid)?;
         }
         if tx.kind == TxKind::Attest {
-            // A heartbeat changes one validator field and nothing a wallet shows.
+            // Nothing here is a payment: a basic reward that was credited has its own record.
             return Ok(());
         }
-        if let Some(StakeOp::ProofReward { epoch, to }) = &plan.stake_op {
+        if let Some(StakeOp::ProofReward { epoch, to, proven_from, origin }) = &plan.stake_op {
             let bounty = self.prover_bounties.remove(epoch).ok_or(Error::Invalid("bounty already paid".into()))?;
+            let next = self.proof_run.next.max(epoch + 1);
+            self.proof_run = ProofRun { from: *proven_from, origin: *origin, next };
             if let Some(d) = bounty.designated {
                 if d != *to {
                     // The prover of the day let its head start pass: it leaves the draw.
@@ -1827,7 +2219,7 @@ impl ChainState {
         }
         let amount = match (&tx.kind, &plan.stake_op) {
             (TxKind::Transfer, _) => Amount(tx.paid_out(&plan.sender)),
-            (_, Some(StakeOp::Stake { amount, .. })) | (_, Some(StakeOp::Unstake { amount, .. })) => *amount,
+            (_, Some(StakeOp::Stake { amount, .. })) | (_, Some(StakeOp::Unstake { amount, .. })) | (_, Some(StakeOp::Activate { amount, .. })) => *amount,
             (_, Some(StakeOp::Register { validator })) => validator.stake,
             // A settings change moves no value; its only output is change.
             (_, Some(StakeOp::SetCompound(_)))
@@ -1843,7 +2235,7 @@ impl ChainState {
             _ => None,
         };
         let to = match &plan.stake_op {
-            Some(StakeOp::Stake { validator, .. }) => self.validators.get(validator).map(|v| v.operator),
+            Some(StakeOp::Stake { validator, .. }) | Some(StakeOp::Activate { validator, .. }) => self.validators.get(validator).map(|v| v.operator),
             Some(StakeOp::Unstake { .. }) | Some(StakeOp::SetCompound(_)) | Some(StakeOp::ProverOptIn(_)) => Some(plan.sender),
             _ => tx.outputs.iter().find(|o| o.address != plan.sender).or(tx.outputs.first()).map(|o| o.address),
         };
@@ -1962,6 +2354,9 @@ impl ChainState {
                 rec.amount = rec.amount.checked_sub(amount)?;
                 rec.unbonding.push(Unbonding { amount, unlock_ms: now_ms + UNBONDING_SECS * 1_000, validator: *validator });
                 self.put_stake(sender, rec);
+                if *validator == PARTICIPATION {
+                    self.participation_stake = self.participation_stake.checked_sub(amount)?;
+                }
                 if let Some(mut v) = self.validators.get(validator).cloned() {
                     v.stake = Amount(v.stake.0.saturating_sub(amount.0));
                     if v.operator == sender {
@@ -1996,6 +2391,52 @@ impl ChainState {
                 }
             }
             StakeOp::OpenRegistration => self.open_registration(),
+            StakeOp::Join { witness, entries } => {
+                *self.joins.entry(*witness).or_default() += entries.len() as u64;
+                for e in entries {
+                    let mut p = Participant {
+                        address: e.address,
+                        since_epoch: self.epoch,
+                        tip: e.tip,
+                        tip_epoch: self.epoch,
+                        unpaid: None,
+                        owed: Amount::ZERO,
+                        tickets: 0,
+                    };
+                    let id = participant_id(&e.address, &e.tip);
+                    // Listed first, so that its level is taken with itself among those sharing the stake.
+                    self.put_participant(id, p.clone());
+                    p.tickets = self.level(&p.address);
+                    self.tickets += p.tickets;
+                    self.put_participant(id, p);
+                }
+            }
+            StakeOp::Attest { id, epoch, reveal } => {
+                let mut p = self.participants.get(id).cloned().ok_or(Error::Invalid("this wallet is not enrolled".into()))?;
+                self.settle_participant(id, &mut p, false, height, now_ms)?;
+                p.tip = *reveal;
+                p.tip_epoch = *epoch;
+                p.unpaid = Some(*epoch);
+                let tickets = self.level(&p.address);
+                self.tickets = self.tickets - p.tickets + tickets;
+                p.tickets = tickets;
+                self.attesters += 1;
+                self.put_participant(*id, p);
+            }
+            StakeOp::Activate { validator, amount } => {
+                let mut rec = self.stakes.get(&sender).cloned().ok_or(Error::Invalid("nothing staked".into()))?;
+                let held = rec.delegations.get(&PARTICIPATION).copied().unwrap_or(Amount::ZERO);
+                let left = held.checked_sub(*amount)?;
+                if left == Amount::ZERO {
+                    rec.delegations.remove(&PARTICIPATION);
+                } else {
+                    rec.delegations.insert(PARTICIPATION, left);
+                }
+                rec.amount = rec.amount.checked_sub(*amount)?;
+                self.participation_stake = self.participation_stake.checked_sub(*amount)?;
+                self.put_stake(sender, rec);
+                self.apply_stake_op(sender, &StakeOp::Stake { validator: *validator, amount: *amount }, height, now_ms, txid)?;
+            }
             // Paid in `apply`, which knows the transaction id for the output.
             StakeOp::ProofReward { .. } => {}
         }
@@ -2128,26 +2569,49 @@ impl ChainState {
     /// Pay one fee reward: restaked into `validator` by default (rule 12 as changed on
     /// 2026-12-13), liquid when the receiver turned restaking off with `SetCompound`, or when the
     /// validator is jailed. Either way a node-local record tags it as a fee.
+    ///
+    /// Liquid rewards collect in `Stake::owed` until there is `MIN_LIQUID_PAYOUT`. Anybody can cause a
+    /// payout, by a payment or a tiny stake, so without that minimum they could fill an address with
+    /// outputs. (The basic reward keeps its own account, `Participant::owed`, and comes here once due.)
     #[allow(clippy::too_many_arguments)]
     fn pay_reward(
         &mut self,
         op: OutPoint,
         to: Address,
         validator: [u8; 32],
-        amount: Amount,
+        mut amount: Amount,
         height: u64,
         now_ms: u64,
         class: RecordClass,
     ) -> Result<()> {
         let compound = self.stakes.get(&to).map(|s| s.compound()).unwrap_or(true);
-        let restake = compound && self.validators.get(&validator).map(|v| !v.jailed).unwrap_or(false);
-        if restake {
-            let mut v = self.validators.get(&validator).cloned().expect("checked above");
-            v.stake = v.stake.checked_add(amount)?;
-            if v.operator == to {
-                v.self_bond = v.self_bond.checked_add(amount)?;
+        let free = validator == PARTICIPATION;
+        let restake = compound && (free || self.validators.get(&validator).map(|v| !v.jailed).unwrap_or(false));
+        if !free {
+            let mut rec = self.stakes.get(&to).cloned().unwrap_or_default();
+            let total = rec.owed.checked_add(amount)?;
+            let wait = !restake && total < consensus::MIN_LIQUID_PAYOUT;
+            let owed = if wait { total } else { Amount::ZERO };
+            if owed != rec.owed {
+                rec.owed = owed;
+                self.put_stake(to, rec);
             }
-            self.put_validator(v);
+            if wait {
+                return Ok(());
+            }
+            amount = total;
+        }
+        if restake {
+            if free {
+                self.participation_stake = self.participation_stake.checked_add(amount)?;
+            } else {
+                let mut v = self.validators.get(&validator).cloned().expect("checked above");
+                v.stake = v.stake.checked_add(amount)?;
+                if v.operator == to {
+                    v.self_bond = v.self_bond.checked_add(amount)?;
+                }
+                self.put_validator(v);
+            }
             let mut rec = self.stakes.get(&to).cloned().unwrap_or_default();
             rec.amount = rec.amount.checked_add(amount)?;
             let d = rec.delegations.entry(validator).or_insert(Amount::ZERO);
@@ -2157,6 +2621,11 @@ impl ChainState {
             self.put_utxo(
                 Utxo { outpoint: op, output: Output::immediate(to, amount), created_height: height, created_ms: now_ms },
             );
+        }
+        // Tens of thousands of wallets credited every day would fill the memory of every node with
+        // records: on a large network each keeps only its own.
+        if free && self.participants.len() > BASIC_RECORDS_MAX && self.watched != Some(to) {
+            return Ok(());
         }
         let id = Hash32::tagged(b"wok/reward-record", &[&op.txid.0, &op.index.to_le_bytes()]);
         self.records.insert(
@@ -2184,42 +2653,120 @@ impl ChainState {
         Ok(())
     }
 
-    /// End of epoch: pay the base pool to every delegation (self-bonds included) held with a
-    /// validator that was active during the epoch, pro rata to plain stake. What rounds down
-    /// stays in the pool for the next epoch; with no active stake the whole pool waits.
-    pub fn distribute_base_pool(&mut self, height: u64, now_ms: u64) -> Result<()> {
-        let pool = self.base_pool.0;
-        if pool == 0 {
-            return Ok(());
+    /// How many enrolled wallets name `address` as their payee (see `MAX_PARTICIPANTS_PER_PAYEE`).
+    fn payee_count(&self, address: &Address) -> u64 {
+        match &self.payees {
+            Some(index) => index.get(address).copied().unwrap_or(0),
+            None => self.participants.values().filter(|p| p.address == *address).count() as u64,
         }
-        let epoch = self.epoch;
-        let active: BTreeSet<[u8; 32]> =
-            self.eligible().into_iter().filter(|v| v.active_epoch == epoch).map(|v| v.id).collect();
-        let mut shares: Vec<(Address, [u8; 32], u64)> = Vec::new();
-        for (address, rec) in &self.stakes {
-            for (vid, amount) in &rec.delegations {
-                if active.contains(vid) && amount.0 > 0 {
-                    shares.push((*address, *vid, amount.0));
+    }
+
+    /// Draw weight of a wallet paid at `address`: its stake, shared between all the participants
+    /// that name the same address, so one large stake cannot lift many identities.
+    fn level(&self, address: &Address) -> u64 {
+        let stake = self.stake_of(address);
+        if stake < consensus::STAKER_LEVEL {
+            return consensus::tickets_for(stake);
+        }
+        let sharing = match &self.payees {
+            Some(index) => index.get(address).copied().unwrap_or(1),
+            None => self.participants.values().filter(|p| p.address == *address).count() as u64,
+        };
+        consensus::tickets_for(Amount(stake.0 / sharing.max(1)))
+    }
+
+    /// Credit the share of the last epoch this wallet attested in, if that epoch has closed. It
+    /// becomes participation stake (the default), or, with restaking off, an output once there is
+    /// at least `MIN_LIQUID_PAYOUT`, or whatever there is when the wallet leaves.
+    fn settle_participant(&mut self, id: &[u8; 32], p: &mut Participant, leaving: bool, height: u64, now_ms: u64) -> Result<()> {
+        if let Some(epoch) = p.unpaid.filter(|e| *e < self.epoch) {
+            p.unpaid = None;
+            if let Some(mut payout) = self.payouts.get(&epoch).copied() {
+                p.owed = p.owed.checked_add(payout.share)?;
+                payout.open = payout.open.saturating_sub(1);
+                if payout.open == 0 {
+                    self.payouts.remove(&epoch);
+                } else {
+                    self.payouts.insert(epoch, payout);
                 }
             }
         }
-        let total: u128 = shares.iter().map(|s| s.2 as u128).sum();
-        if total == 0 {
+        let restake = self.stakes.get(&p.address).map(|s| s.compound()).unwrap_or(true);
+        if p.owed == Amount::ZERO || (!restake && !leaving && p.owed < consensus::MIN_LIQUID_PAYOUT) {
             return Ok(());
         }
-        let base_id = Hash32::tagged(b"wok/base-reward", &[&epoch.to_le_bytes(), &height.to_le_bytes()]);
-        let mut paid = 0u64;
-        for (i, (address, vid, amount)) in shares.into_iter().enumerate() {
-            let part = (pool as u128 * amount as u128 / total) as u64;
-            if part == 0 {
-                continue;
-            }
-            let op = OutPoint { txid: base_id, index: i as u32 };
-            self.pay_reward(op, address, vid, Amount(part), height, now_ms, RecordClass::BaseFee)?;
-            paid += part;
+        let amount = std::mem::replace(&mut p.owed, Amount::ZERO);
+        self.participation_ledger = self.participation_ledger.checked_sub(amount)?;
+        let op = OutPoint { txid: Hash32::tagged(b"wok/basic-reward", &[id, &height.to_le_bytes()]), index: 0 };
+        self.pay_reward(op, p.address, PARTICIPATION, amount, height, now_ms, RecordClass::BaseFee)
+    }
+
+    /// End of epoch, part one: divide the basic pool equally among this epoch's attesters. One entry
+    /// in the ledger whatever their number. What rounds down stays in the pool, and with no attester
+    /// the whole pool waits for the next epoch.
+    pub fn close_basic_pool(&mut self) -> Result<()> {
+        let n = std::mem::take(&mut self.attesters);
+        let share = self.base_pool.0.checked_div(n).unwrap_or(0);
+        if share > 0 {
+            let total = Amount(share * n);
+            self.base_pool = self.base_pool.checked_sub(total)?;
+            self.participation_ledger = self.participation_ledger.checked_add(total)?;
+            self.payouts.insert(self.epoch, EpochPayout { share: Amount(share), open: n });
         }
-        self.base_pool = Amount(pool - paid);
         Ok(())
+    }
+
+    /// How many epochs without an attestation before a wallet is dropped, as the draw stands.
+    pub fn absence_limit(&self) -> u64 {
+        consensus::PARTICIPANT_ABSENCE_EPOCHS * self.epoch_tickets.div_ceil(consensus::ATTESTERS_PER_EPOCH).max(1)
+    }
+
+    /// End of epoch, part two, once the new epoch's number is set: pay off and drop the wallets that
+    /// have been away too long, reset the enrolment quotas and fix the tickets of the new draw.
+    pub fn open_participation(&mut self, height: u64, now_ms: u64) -> Result<()> {
+        let limit = self.absence_limit();
+        let gone: Vec<[u8; 32]> = self
+            .participants
+            .iter()
+            .filter(|(_, p)| self.epoch.saturating_sub(p.tip_epoch) > limit)
+            .map(|(id, _)| *id)
+            .take(consensus::PARTICIPANT_PRUNE_MAX)
+            .collect();
+        for id in gone {
+            let mut p = self.participants.get(&id).cloned().expect("listed above");
+            self.settle_participant(&id, &mut p, true, height, now_ms)?;
+            self.tickets -= p.tickets;
+            self.drop_participant(&id);
+        }
+        self.joins.clear();
+        // Freeze the draw only after every departure and reward has settled. Reweight
+        // all payees, including wallets that did not attest or joined in another batch.
+        if self.payees.is_none() {
+            self.index_payees();
+        }
+        let mut total = 0;
+        let mut changed = Vec::new();
+        for (id, p) in &self.participants {
+            let tickets = self.level(&p.address);
+            total += tickets;
+            if p.tickets != tickets {
+                changed.push((*id, tickets));
+            }
+        }
+        for (id, tickets) in changed {
+            let mut p = self.participants[&id].clone();
+            p.tickets = tickets;
+            self.put_participant(id, p);
+        }
+        self.tickets = total;
+        self.epoch_tickets = total;
+        Ok(())
+    }
+
+    /// Basic rewards of the wallets paid at `address` that are allotted but not credited yet.
+    pub fn basic_pending(&self, address: &Address) -> Amount {
+        let share = |p: &Participant| p.unpaid.and_then(|e| self.payouts.get(&e)).map(|x| x.share.0).unwrap_or(0);
+        Amount(self.participants.values().filter(|p| p.address == *address).map(|p| p.owed.0 + share(p)).sum())
     }
 
     /// Pay out any unbonding stake whose 30 days are over.
@@ -2245,6 +2792,10 @@ impl ChainState {
                     true
                 }
             });
+            // Nothing is staked any more: what is still owed goes out with the last of it.
+            if rec.amount == Amount::ZERO && rec.unbonding.is_empty() && rec.owed > Amount::ZERO {
+                due.push((address, std::mem::replace(&mut rec.owed, Amount::ZERO)));
+            }
             // A record with nothing left in it goes: a "restaking off" preference does not keep it
             // alive for good (a later stake starts again from the default, restaking on). Only a
             // counter that has counted (`nonce > 0`) keeps the record, because a reset counter
@@ -2358,6 +2909,22 @@ impl ChainState {
         self.committee.iter().map(|m| (m.id, m.pubkey.clone())).collect()
     }
 
+    /// Freeze the set of seats paid during the epoch that is starting: the committee members that
+    /// proved liveness in the epoch that just ended (`active_epoch` of the old epoch - 1, or a
+    /// registration in it). Called once, at the epoch boundary and at genesis; see
+    /// [`ChainState::epoch_active`].
+    pub fn open_epoch_active(&mut self) {
+        let epoch = self.epoch;
+        let seated: BTreeSet<[u8; 32]> = self.committee.iter().map(|m| m.id).collect();
+        self.epoch_active = self
+            .validators
+            .values()
+            .filter(|v| !v.jailed && v.active_epoch.saturating_add(1) >= epoch)
+            .map(|v| v.id)
+            .filter(|id| seated.contains(id))
+            .collect();
+    }
+
     // ------------------------------------------------------------------ roots
     //
     // The five roots use Poseidon2 (`state_hash`), so the epoch STARK can prove them cheaply;
@@ -2448,11 +3015,41 @@ impl ChainState {
         self.stakes.remove(a);
     }
 
+    fn put_participant(&mut self, id: [u8; 32], p: Participant) {
+        match &mut self.touched {
+            Some(t) => drop(t.participants.insert(id)),
+            None => drop(self.trees.participant.insert(id, participant_leaf(&p))),
+        }
+        let address = p.address;
+        if self.participants.insert(id, p).is_none() {
+            if let Some(index) = &mut self.payees {
+                *index.entry(address).or_default() += 1;
+            }
+        }
+    }
+
+    fn drop_participant(&mut self, id: &[u8; 32]) {
+        match &mut self.touched {
+            Some(t) => drop(t.participants.insert(*id)),
+            None => drop(self.trees.participant.remove(id)),
+        }
+        let Some(gone) = self.participants.remove(id) else { return };
+        if let Some(index) = &mut self.payees {
+            if let Some(n) = index.get_mut(&gone.address) {
+                *n -= 1;
+                if *n == 0 {
+                    index.remove(&gone.address);
+                }
+            }
+        }
+    }
+
     /// Rebuild the trees from the maps: for genesis, and wherever a state comes from someone else
     /// (a witness inside the proof).
     pub fn rebuild_trees(&mut self) {
         self.trees = StateTrees::rebuild(self);
         self.touched = None;
+        self.build_index();
     }
 
     /// From here on, note which entries change instead of updating the trees at each change. The
@@ -2470,6 +3067,7 @@ impl ChainState {
         self.trees.policy.apply(t.policies.iter().map(|a| (policy_key(a), self.policies.get(a).map(|p| policy_leaf(a, p)))).collect());
         self.trees.validator.apply(t.validators.iter().map(|id| (validator_key(id), self.validators.get(id).map(validator_leaf))).collect());
         self.trees.stake.apply(t.stakes.iter().map(|a| (stake_key(a), self.stakes.get(a).map(|s| stake_leaf(a, s)))).collect());
+        self.trees.participant.apply(t.participants.iter().map(|id| (*id, self.participants.get(id).map(participant_leaf))).collect());
     }
 
     /// A root of trees that are behind their maps would be wrong: never hand one out.
@@ -2485,12 +3083,15 @@ impl ChainState {
             && self.trees.policy.root() == fresh.policy.root()
             && self.trees.validator.root() == fresh.validator.root()
             && self.trees.stake.root() == fresh.stake.root()
+            && self.trees.participant.root() == fresh.participant.root()
     }
 
     /// Everything else in the state: the chain's identity and protocol, the reserve and its
-    /// counters, threshold, epoch, seed, committee, slashed evidence, supply, provers, admissions.
+    /// counters, threshold, epoch, seed, committee, slashed evidence, supply, provers, admissions,
+    /// and participation (the enrolled wallets through the root of their own tree).
     /// Only the height, head and head time are left out, because the header itself states them.
     pub fn globals_root(&self) -> Hash32 {
+        self.assert_trees_settled();
         let globals = ((
             self.total_supply,
             self.escrow_threshold,
@@ -2510,12 +3111,14 @@ impl ChainState {
             self.epoch_seed,
             self.epoch_first_block,
             &self.committee,
+            &self.epoch_active,
             &self.slashed,
             self.base_pool,
         ), (
             self.prover_pool,
             &self.prover_bounties,
             self.epoch_opening,
+            &self.proof_run,
             &self.provers,
             &self.proof_images,
         ));
@@ -2529,7 +3132,19 @@ impl ChainState {
             &self.registrar,
             &self.admitted,
         );
-        state_hash::leaf(b"wok/globals/v1", &bincode::serialize(&(globals, identity)).expect("globals"))
+        let participation = (
+            self.trees.participant.root(),
+            self.participation_stake,
+            self.participation_ledger,
+            &self.payouts,
+            self.attesters,
+            self.tickets,
+            self.epoch_tickets,
+            &self.joins,
+            self.epoch_blocks,
+            self.epoch_ms,
+        );
+        state_hash::leaf(b"wok/globals/v2", &bincode::serialize(&(globals, identity, participation)).expect("globals"))
     }
 
     /// Remove node-local records older than the body window.
@@ -2550,7 +3165,7 @@ impl ChainState {
         let top10_seats = self.committee.iter().filter(|m| top10.contains(&&m.id)).count();
         let power: u128 = self.committee.iter().map(|m| m.power as u128).sum();
         let top10_power: u128 = self.committee.iter().filter(|m| top10.contains(&&m.id)).map(|m| m.power as u128).sum();
-        let bonded: u128 = self.validators.values().map(|v| v.stake.0 as u128).sum();
+        let bonded: u128 = self.staked_supply().0 as u128;
         let unbonding: u128 =
             self.stakes.values().flat_map(|s| s.unbonding.iter().map(|u| u.amount.0 as u128)).sum();
         let bps = |part: u128, whole: u128| -> u64 { if whole == 0 { 0 } else { (part * 10_000 / whole) as u64 } };
@@ -2581,7 +3196,7 @@ impl ChainState {
     }
 
     pub fn staked_supply(&self) -> Amount {
-        Amount(self.validators.values().map(|v| v.stake.0).sum())
+        Amount(self.validators.values().map(|v| v.stake.0).sum::<u64>() + self.participation_stake.0)
     }
 
     /// Mempool rule: the same validation a block would run, against the head.
@@ -2589,12 +3204,8 @@ impl ChainState {
     /// against it, even on a chain that has not forked to it yet.
     pub fn check_mempool(&self, tx: &Tx, now_ms: u64) -> Result<()> {
         let t = now_ms.max(self.head_time_ms + 1);
-        if self.protocol >= crate::PROTOCOL {
-            return self.validate(tx, self.height + 1, t).map(|_| ());
-        }
-        let mut next = self.clone();
-        next.enter_protocol(crate::PROTOCOL, t);
-        next.validate(tx, self.height + 1, t).map(|_| ())
+        let protocol = self.protocol.max(crate::PROTOCOL);
+        self.validate_as(tx, self.height + 1, t, protocol).map(|_| ())
     }
 }
 
