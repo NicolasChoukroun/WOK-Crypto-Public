@@ -19,6 +19,7 @@ pub mod epoch_proof;
 pub mod error;
 pub mod genesis;
 pub mod hash;
+pub mod history;
 pub mod keys;
 pub mod memo;
 pub mod mnemonic;

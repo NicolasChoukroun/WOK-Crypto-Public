@@ -384,13 +384,7 @@ pub fn execute_owned(
     timestamp_ms: u64,
     with_roots: bool,
 ) -> Result<(ChainState, Derived)> {
-    // What the rules read from the state before this block, captured before anything changes.
     let height = next.height + 1;
-    let prev_head = next.head;
-    let prev_epoch = next.epoch;
-    let prev_epoch_seed = next.epoch_seed;
-    let prev_epoch_first_block = next.epoch_first_block;
-    let prev_epoch_start_ms = next.epoch_start_ms;
     let total = total_fees(txs).0;
     let split = fee_split(&next, total);
     next.height = height;
@@ -416,6 +410,19 @@ pub fn execute_owned(
         }
         next.apply_validated(tx, height, timestamp_ms)?;
     }
+    finish_execution(next, split, expelled, with_roots)
+}
+
+// The parent hash and epoch markers stay fixed until this step. Both proposal
+// selection and independent validation settle rewards and epoch changes here.
+fn finish_execution(mut next: ChainState, split: FeeSplit, expelled: bool, with_roots: bool) -> Result<(ChainState, Derived)> {
+    let height = next.height;
+    let timestamp_ms = next.head_time_ms;
+    let prev_head = next.head;
+    let prev_epoch = next.epoch;
+    let prev_epoch_seed = next.epoch_seed;
+    let prev_epoch_first_block = next.epoch_first_block;
+    let prev_epoch_start_ms = next.epoch_start_ms;
     next.release_unbonded(height, timestamp_ms);
     next.credit_fees(&coinbase_id(prev_head, height), height, timestamp_ms, &split.validators)?;
     next.reserve = Amount(next.reserve.0.saturating_add(split.reserve));
@@ -490,7 +497,14 @@ pub fn header_for(
     let mut s = state.clone();
     s.enter_protocol(PROTOCOL, timestamp_ms);
     let (_, d) = execute_owned(s, txs, evidence, timestamp_ms, true)?;
-    Ok(BlockHeader {
+    Ok(candidate_header(state, txs, evidence, producer_id, round, timestamp_ms, d))
+}
+
+fn candidate_header(
+    state: &ChainState, txs: &[Tx], evidence: &[DoubleSign], producer_id: [u8; 32],
+    round: u32, timestamp_ms: u64, d: Derived,
+) -> BlockHeader {
+    BlockHeader {
         version: PROTOCOL,
         network: state.network,
         height: state.height + 1,
@@ -514,7 +528,54 @@ pub fn header_for(
         producer_id,
         fee_split: d.fee_split,
         next_committee: d.next_committee,
-    })
+    }
+}
+
+/// A producer applies pool entries once, in order. Only the producer uses this
+/// draft. Voters and the commit path still execute the entire block independently.
+pub struct Candidate<'a> {
+    parent: &'a ChainState,
+    next: ChainState,
+    txs: Vec<Tx>,
+    seen: BTreeSet<Hash32>,
+}
+
+impl<'a> Candidate<'a> {
+    pub fn new(parent: &'a ChainState, now: u64) -> Self {
+        let mut next = parent.clone();
+        next.enter_protocol(PROTOCOL, now);
+        next.height += 1;
+        next.head_time_ms = now;
+        Self { parent, next, txs: Vec::new(), seen: BTreeSet::new() }
+    }
+
+    pub fn count(&self) -> usize { self.txs.len() }
+
+    pub fn try_add(&mut self, tx: Tx) -> Result<bool> {
+        let height = self.next.height;
+        let now = self.next.head_time_ms;
+        let Ok(plan) = self.next.validate(&tx, height, now) else { return Ok(false) };
+        if !self.seen.insert(tx.txid()) { return Ok(false); }
+        self.next.apply(&tx, &plan, height, now)?;
+        self.txs.push(tx);
+        Ok(true)
+    }
+
+    pub fn finish(self, producer: [u8; 32], round: u32, evidence: Vec<DoubleSign>) -> Result<Block> {
+        let Self { parent, next, txs, .. } = self;
+        let now = next.head_time_ms;
+        // Evidence precedes transactions. If present, re-execute in consensus
+        // order. If incompatible, the selected transactions still stand alone.
+        if !evidence.is_empty() {
+            if let Ok(header) = header_for(parent, &txs, &evidence, producer, round, now) {
+                return Ok(Block { header, txs, evidence, qc: None });
+            }
+        }
+        let split = fee_split(parent, total_fees(&txs).0);
+        let (_, d) = finish_execution(next, split, false, true)?;
+        let header = candidate_header(parent, &txs, &[], producer, round, now, d);
+        Ok(Block { header, txs, evidence: Vec::new(), qc: None })
+    }
 }
 
 /// Everything a validator checks on a proposal before it prevotes, without the certificate.
@@ -625,11 +686,15 @@ fn finish_proposal(mut state: ChainState, block: &Block, check_roots: bool) -> R
 /// Apply a certified block: full proposal checks plus the precommit certificate, verified
 /// against the committee in office before the block.
 pub fn apply_block(state: &mut ChainState, block: &Block, now_ms: u64) -> Result<()> {
+    *state = certified_state(state, block, now_ms)?;
+    Ok(())
+}
+
+/// Stage a certified transition so a node can persist its body before publishing it.
+pub fn certified_state(state: &ChainState, block: &Block, now_ms: u64) -> Result<ChainState> {
     let qc = block.qc.as_ref().ok_or(Error::BadQuorum)?;
     qc.verify(&state.genesis_hash, &state.committee, block.header.height, &block.hash())?;
-    let next = check_proposal(state, block, now_ms)?;
-    *state = next;
-    Ok(())
+    check_proposal(state, block, now_ms)
 }
 
 #[cfg(test)]

@@ -943,9 +943,15 @@ pub fn build_nft_unlist(state: &ChainState, keys: &WalletKeys, from: &Address, i
 
 /// Buy a listed token. The outputs pay the seller (price less the royalty) and the royalty address;
 /// the fee and the price come from the buyer's coins.
-pub fn build_nft_buy(state: &ChainState, keys: &WalletKeys, from: &Address, id: crate::Hash32, height: u64, now_ms: u64) -> Result<Tx> {
+pub fn build_nft_buy(
+    state: &ChainState, keys: &WalletKeys, from: &Address, id: crate::Hash32,
+    expected_seller: Address, expected_price: Amount, height: u64, now_ms: u64,
+) -> Result<Tx> {
     let n = state.nfts.get(&id).ok_or_else(|| Error::Invalid("unknown NFT".into()))?;
     let listing = n.listing.clone().ok_or_else(|| Error::Invalid("this token is not for sale".into()))?;
+    if n.owner != expected_seller || listing.price != expected_price {
+        return Err(Error::Invalid("listing changed, refresh and confirm the new offer".into()));
+    }
     let price = listing.price;
     let royalty = if n.royalty_bps > 0 && n.royalty_to != n.owner {
         crate::nft::royalty_of(price, n.royalty_bps)
@@ -970,6 +976,7 @@ pub fn build_nft_update(
     height: u64,
     now_ms: u64,
 ) -> Result<Tx> {
+    let n = state.nfts.get(&id).ok_or_else(|| Error::Invalid("unknown NFT".into()))?;
     nft_tx(
         state,
         keys,
@@ -977,7 +984,7 @@ pub fn build_nft_update(
         Action::UpdateNft { id, description: description.to_string(), pointer: pointer.to_string() },
         Amount::ZERO,
         Vec::new(),
-        Amount::ZERO,
+        crate::nft::update_growth_fee(n, description, pointer),
         height,
         now_ms,
     )

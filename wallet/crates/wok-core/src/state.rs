@@ -360,6 +360,59 @@ pub struct TxRecord {
     /// A fee reward that was restaked (compound on) rather than paid liquid.
     #[serde(default)]
     pub restaked: bool,
+    /// Multi-output payment details. The node stores these in the chain file extension
+    /// so old chain files and proof inputs keep their original record encoding.
+    #[serde(skip)]
+    pub payments: Vec<Payment>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Payment {
+    pub index: u32,
+    pub output: Output,
+    pub reclaimed_by: Option<Hash32>,
+}
+
+impl Payment {
+    pub fn from_outputs(outputs: &[Output], sender: Address) -> Vec<Self> {
+        let external = outputs.iter().enumerate().filter(|(_, o)| o.address != sender);
+        if external.clone().nth(1).is_none() {
+            return Vec::new();
+        }
+        external.map(|(i, o)| Self { index: i as u32, output: o.clone(), reclaimed_by: None }).collect()
+    }
+}
+
+impl TxRecord {
+    pub fn recipients(&self) -> impl Iterator<Item = Address> + '_ {
+        self.to.into_iter().filter(|_| self.payments.is_empty())
+            .chain(self.payments.iter().map(|p| p.output.address))
+    }
+
+    /// Keep a single transaction identity and associate memos only with their output.
+    pub fn summarize_payments(&mut self) {
+        let Some(first) = self.payments.first() else { return };
+        self.to = self.payments.iter().all(|p| p.output.address == first.output.address).then_some(first.output.address);
+        self.amount = Amount(self.payments.iter().map(|p| p.output.amount.0).sum());
+        self.memo = (self.payments.len() == 1).then(|| first.output.memo.clone()).flatten();
+        self.memo_kem = (self.payments.len() == 1).then(|| first.output.memo_kem.clone()).flatten();
+        self.unlock_ms = self.payments.iter().find_map(|p| match p.output.release {
+            Release::Escrowed { unlock_time_ms } if p.reclaimed_by.is_none() && unlock_time_ms != 0 => Some(unlock_time_ms),
+            _ => None,
+        });
+        if self.status != TxStatus::Pending {
+            let reversed = self.payments.iter().all(|p| p.reclaimed_by.is_some());
+            self.status = if reversed { TxStatus::Reclaimed } else { TxStatus::Confirmed };
+            self.related = if reversed { first.reclaimed_by } else { None };
+        }
+    }
+
+    pub fn for_recipients(&self, include: impl Fn(&Address) -> bool) -> Self {
+        let mut row = self.clone();
+        row.payments.retain(|p| include(&p.output.address));
+        row.summarize_payments();
+        row
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -552,7 +605,7 @@ pub struct ChainState {
     pub validators: BTreeMap<[u8; 32], Validator>,
     pub stakes: BTreeMap<Address, Stake>,
     /// Node-local, uncommitted, pruned after `BODY_RETENTION_SECS`.
-    pub records: BTreeMap<Hash32, TxRecord>,
+    pub records: crate::history::History,
     pub fees_paid: Amount,
     pub escrow_threshold: Amount,
     pub fee_reserve_bps: u64,
@@ -727,7 +780,7 @@ impl ChainState {
             policies: BTreeMap::new(),
             validators: BTreeMap::new(),
             stakes: BTreeMap::new(),
-            records: BTreeMap::new(),
+            records: Default::default(),
             fees_paid: Amount::ZERO,
             escrow_threshold: consensus::SPEND_THRESHOLD,
             fee_reserve_bps: consensus::FEE_RESERVE_BPS,
@@ -871,7 +924,7 @@ impl ChainState {
         let seen_recently = self
             .records
             .values()
-            .any(|r| r.to.as_ref() == Some(address) || r.from.as_ref() == Some(address));
+            .any(|r| r.from.as_ref() == Some(address) || r.recipients().any(|a| a == *address));
         AddressInfo {
             address: address.encode(),
             kind: Some(address.kind),
@@ -2255,6 +2308,7 @@ impl ChainState {
                 TxRecord {
                     txid,
                     height,
+                    payments: Vec::new(),
                     kind: TxKind::Prove,
                     amount: bounty.amount,
                     fee: Amount::ZERO,
@@ -2304,35 +2358,54 @@ impl ChainState {
         if tx.kind == TxKind::Reclaim {
             for op in &plan.spends {
                 if let Some(original) = self.records.get_mut(&op.txid) {
-                    original.status = TxStatus::Reclaimed;
-                    original.related = Some(txid);
+                    if original.payments.is_empty() {
+                        original.status = TxStatus::Reclaimed;
+                        original.related = Some(txid);
+                    } else if let Some(p) = original.payments.iter_mut().find(|p| p.index == op.index) {
+                        p.reclaimed_by = Some(txid);
+                        original.summarize_payments();
+                    }
                     related.get_or_insert(op.txid);
                 }
             }
             related.get_or_insert_with(|| plan.spends.first().map(|o| o.txid).unwrap_or(Hash32::ZERO));
         }
-        self.records.insert(
+        // Memos live only in signed outputs. The chain assigns the common escrow
+        // deadline during validation and strips memos from the spendable UTXOs.
+        let mut payments = if matches!(tx.kind, TxKind::Transfer | TxKind::Nft) {
+            Payment::from_outputs(&tx.outputs, plan.sender)
+        } else {
+            Vec::new()
+        };
+        if let Some(unlock_time_ms) = unlock_ms {
+            for p in &mut payments {
+                if p.output.release.is_escrowed() {
+                    p.output.release = Release::Escrowed { unlock_time_ms };
+                }
+            }
+        }
+        let mut record = TxRecord {
             txid,
-            TxRecord {
-                txid,
-                height,
-                kind: tx.kind,
-                amount,
-                fee: plan.fee,
-                fee_payer: (plan.fee_from_reserve == Amount::ZERO).then_some(plan.sender),
-                fee_source: tx.fee_source,
-                time_ms: now_ms,
-                status: TxStatus::Confirmed,
-                from: Some(unstake_from.unwrap_or(plan.sender)),
-                to,
-                memo: tx.outputs.iter().find_map(|o| o.memo.clone()),
-                memo_kem: tx.outputs.iter().find_map(|o| o.memo_kem.clone()),
-                class: RecordClass::Tx,
-                unlock_ms,
-                related,
-                restaked: false,
-            },
-        );
+            height,
+            payments,
+            kind: tx.kind,
+            amount,
+            fee: plan.fee,
+            fee_payer: (plan.fee_from_reserve == Amount::ZERO).then_some(plan.sender),
+            fee_source: tx.fee_source,
+            time_ms: now_ms,
+            status: TxStatus::Confirmed,
+            from: Some(unstake_from.unwrap_or(plan.sender)),
+            to,
+            memo: tx.outputs.iter().find_map(|o| o.memo.clone()),
+            memo_kem: tx.outputs.iter().find_map(|o| o.memo_kem.clone()),
+            class: RecordClass::Tx,
+            unlock_ms,
+            related,
+            restaked: false,
+        };
+        record.summarize_payments();
+        self.records.insert(txid, record);
         self.fees_paid = Amount(self.fees_paid.0.saturating_add(plan.fee.0));
         if plan.fee_from_reserve.0 > 0 {
             let day = now_ms / DAY_MS;
@@ -2688,6 +2761,7 @@ impl ChainState {
         self.records.insert(
             id,
             TxRecord {
+                payments: Vec::new(),
                 txid: id,
                 height,
                 kind: if restake { TxKind::Delegate } else { TxKind::Transfer },
@@ -3250,7 +3324,7 @@ impl ChainState {
     /// Remove node-local records older than the body window.
     pub fn prune_records(&mut self, now_ms: u64) {
         let cutoff = now_ms.saturating_sub(BODY_RETENTION_SECS * 1_000);
-        self.records.retain(|_, r| r.time_ms >= cutoff);
+        self.records.prune(cutoff);
     }
 
     /// The published decentralisation figures, computed from state alone.

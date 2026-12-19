@@ -150,6 +150,12 @@ pub fn nft_fee_for(n: &Nft) -> Amount {
     Amount(NFT_STATE_FEE_BASE.0.saturating_add(NFT_STATE_FEE_PER_BYTE.0.saturating_mul(size)))
 }
 
+/// Only the two variable-length strings change size. Their length prefixes are fixed.
+pub fn update_growth_fee(n: &Nft, description: &str, pointer: &str) -> Amount {
+    let growth = (description.len() + pointer.len()).saturating_sub(n.description.len() + n.pointer.len());
+    Amount(NFT_STATE_FEE_PER_BYTE.0.saturating_mul(growth as u64))
+}
+
 /// The state fee for a new collection record.
 pub fn collection_fee_for(c: &NftCollection) -> Amount {
     let size = bincode::serialized_size(c).unwrap_or(u64::MAX);
@@ -402,11 +408,12 @@ fn charge_payment(
     policy: &mut KeyPolicy,
     threshold: Amount,
     dest: Address,
+    approval_amount: Amount,
     amount: Amount,
     now_ms: u64,
 ) -> Result<()> {
     let trusted = policy.trusted.get(&dest).filter(|t| t.mature(now_ms)).cloned();
-    if amount > threshold && trusted.is_none() {
+    if approval_amount > threshold && trusted.is_none() {
         return Err(match dest.kind {
             crate::address::AddressKind::Direct => Error::DirectAboveThreshold,
             crate::address::AddressKind::Escrow => Error::PayeeCoolOff,
@@ -558,7 +565,7 @@ impl ChainState {
                             if !funded {
                                 return Err(Error::Invalid("the mint price was not paid to the creator".into()));
                             }
-                            charge_payment(policy, threshold, c.creator, Amount(paid), now_ms)?;
+                            charge_payment(policy, threshold, c.creator, c.mint_price, Amount(paid), now_ms)?;
                             check.fee_base = Amount(paid);
                         } else if !change_only {
                             return Err(Error::Invalid("the only output of this mint is change".into()));
@@ -698,7 +705,12 @@ impl ChainState {
                         "a purchase pays the seller and the royalty exactly; the rest is change".into(),
                     ));
                 }
-                charge_payment(policy, threshold, n.owner, price, now_ms)?;
+                // Require trust based on gross price, but count only actual external
+                // payments against destination and global spending caps.
+                charge_payment(policy, threshold, n.owner, price, seller_gets, now_ms)?;
+                if royalty.0 > 0 && n.royalty_to != *sender {
+                    charge_payment(policy, threshold, n.royalty_to, royalty, royalty, now_ms)?;
+                }
                 check.fee_base = price;
                 let mut n2 = n.clone();
                 n2.owner = *sender;
@@ -716,6 +728,7 @@ impl ChainState {
                     return Err(Error::Invalid("the only output of an update is change".into()));
                 }
                 let mut n2 = n.clone();
+                check.state_fee = update_growth_fee(n, description, pointer);
                 n2.description = description.clone();
                 n2.pointer = pointer.clone();
                 n2.updated_height = height;

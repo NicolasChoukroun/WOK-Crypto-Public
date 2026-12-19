@@ -851,6 +851,63 @@ fn a_partial_unstake_keeps_the_rest_bonded() {
 }
 
 #[test]
+fn candidate_matches_full_execution_at_epoch_boundary() {
+    let mut chain = Chain::new();
+    chain.state.epoch_blocks = 1;
+    let dest = addr(&user(9), AddressKind::Direct);
+    let tx = build_transfer(&chain.state, &faucet(), &faucet_addr(), &dest,
+        Amount::from_wok(100), false, None, chain.state.height, chain.now).unwrap();
+    let expected = chain.build(vec![tx.clone()], vec![]).unwrap();
+    let mut draft = wok_core::block::Candidate::new(&chain.state, chain.now);
+    assert!(draft.try_add(tx.clone()).unwrap());
+    assert!(!draft.try_add(tx).unwrap());
+    let result = draft.finish(expected.header.producer_id, expected.header.round, vec![]).unwrap();
+    assert_eq!(result.hash(), expected.hash());
+    assert!(result.header.is_epoch_boundary());
+    chain.commit_block(result).unwrap();
+}
+
+#[test]
+fn multi_output_reclaim_preserves_other_recipients_and_history_snapshots() {
+    use wok_core::state::TxStatus;
+    let mut chain = Chain::new();
+    let a = addr(&user(3), AddressKind::Escrow);
+    let b = addr(&user(4), AddressKind::Escrow);
+    let input = chain.state.utxos.values().find(|u| u.output.address == faucet_addr()
+        && u.output.release == Release::Immediate).unwrap().output.amount;
+    let tx = chain.raw(TxKind::Transfer, vec![
+        Output::escrowed(a, Amount::from_wok(20), faucet_addr()),
+        Output::escrowed(b, Amount::from_wok(30), faucet_addr()),
+        Output::immediate(faucet_addr(), Amount(input.0 - 55 * UNIT)),
+    ], None);
+    let id = tx.txid();
+    chain.commit(vec![tx]).unwrap();
+    let before = chain.state.records.clone();
+    assert!(std::ptr::eq(&before[&id], &chain.state.records[&id]));
+    assert_eq!(before[&id].to, None);
+    assert_eq!(before[&id].amount, Amount::from_wok(50));
+    let op = OutPoint { txid: id, index: 0 };
+    let tx = wallet::build_reclaim(&chain.state, &faucet(), &faucet_addr(), &[op], chain.state.height, chain.now).unwrap();
+    let reclaim = tx.txid();
+    chain.commit(vec![tx]).unwrap();
+    let row = &chain.state.records[&id];
+    assert_eq!(row.status, TxStatus::Confirmed);
+    assert_eq!(row.payments[0].reclaimed_by, Some(reclaim));
+    assert_eq!(before[&id].payments[0].reclaimed_by, None);
+    let first = row.for_recipients(|dest| *dest == a);
+    let second = row.for_recipients(|dest| *dest == b);
+    assert_eq!((first.amount, first.status, first.related), (Amount::from_wok(20), TxStatus::Reclaimed, Some(reclaim)));
+    assert_eq!((second.amount, second.status), (Amount::from_wok(30), TxStatus::Confirmed));
+    assert!(second.unlock_ms.is_some());
+    let cutoff = row.time_ms + consensus::BODY_RETENTION_SECS * 1000;
+    chain.state.prune_records(cutoff);
+    assert!(chain.state.records.contains_key(&id));
+    chain.state.prune_records(cutoff + 1);
+    assert!(!chain.state.records.contains_key(&id));
+    assert!(before.contains_key(&id));
+}
+
+#[test]
 fn a_reclaim_marks_the_original_record_and_links_both() {
     let mut chain = Chain::new();
     let to = addr(&user(3), AddressKind::Escrow);

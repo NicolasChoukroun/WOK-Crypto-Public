@@ -292,7 +292,7 @@ fn a_token_moves_between_owners_and_a_listing_clears_on_transfer() {
     // The listing went with the token: the previous owner cannot buy it back at the old price,
     // and a buy transaction for a token that is not for sale does not even build.
     assert!(matches!(
-        wallet::build_nft_buy(&net.state, &k1, &a1, id, net.state.height, net.now),
+        wallet::build_nft_buy(&net.state, &k1, &a1, id, a2, Amount::from_wok(1), net.state.height, net.now),
         Err(Error::Invalid(_))
     ));
 }
@@ -313,7 +313,17 @@ fn a_sale_pays_the_seller_the_royalty_and_moves_the_token() {
 
     let before = |net: &Net, a: &Address| net.state.balance(a).0;
     let (seller0, founder0, buyer0) = (before(&net, &a1), before(&net, &addr(&founder())), before(&net, &a2));
-    let buy = wallet::build_nft_buy(&net.state, &k2, &a2, id, net.state.height, net.now).unwrap();
+    let buy = wallet::build_nft_buy(&net.state, &k2, &a2, id, a1, Amount::from_wok(1000), net.state.height, net.now).unwrap();
+    let recipient = addr(&founder());
+    for (seller, price) in [(a1, 999), (recipient, 1000)] {
+        assert!(wallet::build_nft_buy(&net.state, &k2, &a2, id, seller, Amount::from_wok(price), net.state.height, net.now).is_err());
+    }
+    let policy = net.state.policies.entry(a2).or_insert_with(KeyPolicy::fresh);
+    policy.trusted.insert(recipient, TrustEntry { since_ms: 0, daily_cap: Amount::from_wok(49) });
+    net.state.rebuild_trees();
+    assert_eq!(net.state.check_mempool(&buy, net.now), Err(Error::DestinationCap));
+    net.state.policies.get_mut(&a2).unwrap().trusted.get_mut(&recipient).unwrap().daily_cap = Amount::from_wok(50);
+    net.state.rebuild_trees();
     // The outputs: 950 to the seller, 50 (5 %) to the royalty address, the rest back to the buyer.
     let paid: Vec<(Address, u64)> = buy
         .outputs
@@ -326,6 +336,8 @@ fn a_sale_pays_the_seller_the_royalty_and_moves_the_token() {
     assert!(paid.contains(&(addr(&founder()), Amount::from_wok(50).0)));
     assert!(buy.outputs.iter().all(|o| matches!(o.release, Release::Immediate)));
     net.commit(vec![buy.clone()]).unwrap();
+    assert_eq!(net.state.policy(&a2).spent_to(&recipient, net.now), Amount::from_wok(50).0);
+    assert_eq!(net.state.policy(&a2).spent_global(net.now), Amount::from_wok(1000).0);
 
     assert_eq!(net.state.nfts[&id].owner, a2);
     assert!(net.state.nfts[&id].listing.is_none());
@@ -353,7 +365,7 @@ fn a_purchase_above_the_threshold_needs_a_trusted_payee_and_listings_expire() {
     // the buyer never trusted: the purchase is refused, like any untrusted payment that large.
     let list = wallet::build_nft_list(&net.state, &k1, &a1, id, Amount::from_wok(6_000), 0, net.state.height, net.now).unwrap();
     net.commit(vec![list]).unwrap();
-    let buy = wallet::build_nft_buy(&net.state, &k2, &a2, id, net.state.height, net.now).unwrap();
+    let buy = wallet::build_nft_buy(&net.state, &k2, &a2, id, a1, Amount::from_wok(6000), net.state.height, net.now).unwrap();
     assert_eq!(net.state.check_mempool(&buy, net.now), Err(Error::DirectAboveThreshold));
 
     // Trusted and mature, but with a destination cap under the price: refused by the cap.
@@ -390,7 +402,7 @@ fn a_purchase_above_the_threshold_needs_a_trusted_payee_and_listings_expire() {
     // Two empty blocks later the expiry height has passed.
     net.commit(vec![]).unwrap();
     net.commit(vec![]).unwrap();
-    let late = wallet::build_nft_buy(&net.state, &k2, &a2, id, net.state.height, net.now).unwrap();
+    let late = wallet::build_nft_buy(&net.state, &k2, &a2, id, a3, Amount::from_wok(10), net.state.height, net.now).unwrap();
     assert!(matches!(net.state.check_mempool(&late, net.now), Err(Error::Invalid(_))));
 }
 
@@ -510,6 +522,46 @@ fn collection_limits_open_mints_and_soulbound_tokens() {
     )
     .unwrap();
     assert!(matches!(net.state.check_mempool(&over_collections, net.now), Err(Error::Invalid(_))));
+}
+
+#[test]
+fn a_buyer_receiving_the_royalty_spends_only_the_seller_share() {
+    let mut net = Net::new(4);
+    let (_, id) = mint_crystalis(&mut net);
+    let buyer = founder();
+    let seller = user(1);
+    let (a, b) = (addr(&buyer), addr(&seller));
+    net.pay(b, 50);
+    let gift = wallet::build_nft_transfer(&net.state, &buyer, &a, id, &b, net.state.height, net.now).unwrap();
+    net.commit(vec![gift]).unwrap();
+    let price = Amount::from_wok(1000);
+    let list = wallet::build_nft_list(&net.state, &seller, &b, id, price, 0, net.state.height, net.now).unwrap();
+    net.commit(vec![list]).unwrap();
+    let before = net.state.policy(&a).spent_global(net.now);
+    let buy = wallet::build_nft_buy(&net.state, &buyer, &a, id, b, price, net.state.height, net.now).unwrap();
+    net.commit(vec![buy]).unwrap();
+    assert_eq!(net.state.policy(&a).spent_global(net.now) - before, Amount::from_wok(950).0);
+}
+
+#[test]
+fn metadata_growth_requires_the_additional_state_fee() {
+    let mut net = Net::new(4);
+    let (_, id) = mint_crystalis(&mut net);
+    let k = founder();
+    let a = addr(&k);
+    let description = "é".repeat(128);
+    let pointer = format!("https://{}", "a".repeat(120));
+    let fee = nft::update_growth_fee(&net.state.nfts[&id], &description, &pointer);
+    assert!(fee.0 > 0);
+    let update = wallet::build_nft_update(&net.state, &k, &a, id, &description, &pointer, net.state.height, net.now).unwrap();
+    let mut cheap = update.clone();
+    cheap.fee.0 -= fee.0;
+    cheap.outputs[0].amount.0 += fee.0;
+    cheap.clear_signatures();
+    cheap.sign_spend(&k).unwrap();
+    assert_eq!(net.state.check_mempool(&cheap, net.now), Err(Error::FeeTooLow));
+    net.commit(vec![update]).unwrap();
+    assert_eq!(nft::update_growth_fee(&net.state.nfts[&id], "", ""), Amount::ZERO);
 }
 
 #[test]
