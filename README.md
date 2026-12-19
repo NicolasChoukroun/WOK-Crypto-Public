@@ -34,6 +34,9 @@ you choose, validates the chain and earns fees.
 - **Two-phase BFT, votes by stake.** Every eligible validator sits on the committee, up to 64. A
   block needs prevotes, then precommits, each worth more than two thirds of the committee's stake.
   Fees are capped at 15 % of eligible stake per validator, and equivocation costs half the stake.
+- **Native tokens, no smart contracts.** An NFT is a small record in chain state (owner, title,
+  description, the BLAKE3 hash of its artwork) moved by eight fixed operations; the artwork stays
+  off chain on desktop store nodes and is checked against that hash. Crystalis is the first.
 
 ## Screenshots
 
