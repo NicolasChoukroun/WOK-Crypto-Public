@@ -3,7 +3,7 @@ members = ["crates/wok-core", "crates/wok-zk"]
 resolver = "2"
 
 [workspace.package]
-version = "1.5.1"
+version = "1.6.0"
 edition = "2021"
 rust-version = "1.87"
 authors = ["Nicolas Choukroun", "Nikkoid LLC"]
@@ -13,6 +13,7 @@ repository = "https://wok.nikkoid.com"
 [workspace.dependencies]
 wok-core = { path = "crates/wok-core" }
 wok-light = { path = "crates/wok-light" }
+wok-mobile = { path = "crates/wok-mobile" }
 wok-zk = { path = "crates/wok-zk" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

@@ -22,6 +22,7 @@ use crate::consensus::{
 };
 use crate::error::{Error, Result};
 use crate::hash::Hash32;
+use crate::nft::{self, Nft, NftCollection, NftOp};
 use crate::state_hash;
 use crate::keys::{verify_with, PublicKeyBundle};
 use crate::participation::{leads_to, participant_id, EpochPayout, Participant, PARTICIPATION};
@@ -394,6 +395,8 @@ pub struct SpendPlan {
     pub fee_from_stake: Option<[u8; 32]>,
     pub input_total: Amount,
     pub output_total: Amount,
+    /// The NFT records an `TxKind::Nft` transaction creates, changes or removes.
+    pub nft_ops: Vec<NftOp>,
 }
 
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
@@ -448,6 +451,10 @@ pub struct StateTrees {
     pub stake: crate::sparse::SparseTree,
     /// The enrolled wallets. Its root is part of `globals_root`, so the header keeps five roots.
     pub participant: crate::sparse::SparseTree,
+    /// The native NFT records and collections (protocol 4, `crate::nft`). Its root joins the other
+    /// set roots in `globals_root` from protocol 4 on, so the header keeps five roots.
+    #[serde(default)]
+    pub nft: crate::sparse::SparseTree,
 }
 
 /// Keys and leaf digests. Each leaf commits to its full encoded record, exactly as the old
@@ -505,11 +512,18 @@ impl StateTrees {
             participant: crate::sparse::SparseTree::from_pairs(
                 state.participants.iter().map(|(id, p)| (*id, participant_leaf(p))),
             ),
+            nft: crate::sparse::SparseTree::from_pairs(
+                state
+                    .nfts
+                    .iter()
+                    .map(|(id, n)| (nft::nft_key(&id.0), nft::nft_leaf(n)))
+                    .chain(state.collections.iter().map(|(id, c)| (nft::collection_key(&id.0), nft::collection_leaf(c)))),
+            ),
         }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.utxo.is_empty() && self.policy.is_empty() && self.validator.is_empty() && self.stake.is_empty() && self.participant.is_empty()
+        self.utxo.is_empty() && self.policy.is_empty() && self.validator.is_empty() && self.stake.is_empty() && self.participant.is_empty() && self.nft.is_empty()
     }
 }
 
@@ -521,6 +535,8 @@ struct Touched {
     validators: BTreeSet<[u8; 32]>,
     stakes: BTreeSet<Address>,
     participants: BTreeSet<[u8; 32]>,
+    nfts: BTreeSet<Hash32>,
+    collections: BTreeSet<Hash32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -610,6 +626,19 @@ pub struct ChainState {
     pub registrar: Option<Address>,
     /// Validator ids admitted and not registered yet.
     pub admitted: BTreeSet<[u8; 32]>,
+    // ---- native NFTs (protocol 4, `crate::nft`)
+    /// Every token, by id (the id of the minting transaction). Committed by `trees.nft`.
+    #[serde(default)]
+    pub nfts: BTreeMap<Hash32, Nft>,
+    /// Every collection, by id (the id of the transaction that created it).
+    #[serde(default)]
+    pub collections: BTreeMap<Hash32, NftCollection>,
+    /// Tokens minted per creator and not destroyed since, for the per-creator cap.
+    #[serde(default)]
+    pub nft_creators: BTreeMap<Address, u64>,
+    /// Collections created per address.
+    #[serde(default)]
+    pub collection_creators: BTreeMap<Address, u64>,
     // ---- participation (`crate::participation`)
     /// Every enrolled wallet, by participant id.
     pub participants: BTreeMap<[u8; 32], Participant>,
@@ -731,6 +760,10 @@ impl ChainState {
             protocol_since_ms: 0,
             registrar: None,
             admitted: BTreeSet::new(),
+            nfts: BTreeMap::new(),
+            collections: BTreeMap::new(),
+            nft_creators: BTreeMap::new(),
+            collection_creators: BTreeMap::new(),
             participants: BTreeMap::new(),
             participation_stake: Amount::ZERO,
             participation_ledger: Amount::ZERO,
@@ -1182,6 +1215,8 @@ impl ChainState {
         let mut freeze = Vec::new();
         let mut stake_op = None;
         let mut staked = 0u64;
+        let mut nft_ops: Vec<NftOp> = Vec::new();
+        let mut state_fee: u64 = 0;
         let fee_base: u64;
 
         match tx.kind {
@@ -1448,13 +1483,27 @@ impl ChainState {
                 }
                 fee_base = 0;
             }
+            TxKind::Nft => {
+                // A frozen key (or one inside its policy cool-off) must co-sign any spend from it,
+                // NFTs included; the rules of the action itself live in `validate_nft`.
+                if policy.frozen || policy_recent {
+                    require_recovery(tx)?;
+                }
+                let action = tx.action.as_ref().ok_or(Error::Invalid("an NFT transaction needs an action".into()))?;
+                let checked = self.validate_nft(tx, &sender, action, &mut policy, height, now_ms)?;
+                nft_ops = checked.ops;
+                fee_base = checked.fee_base.0;
+                state_fee = checked.state_fee.0;
+            }
             TxKind::Attest | TxKind::Prove => unreachable!(),
         }
 
         let size = tx.size();
         let min_fee = consensus::fee_for(Amount(fee_base), size, tx.escrowed());
         let byte_floor = Amount((size as u64).saturating_mul(MIN_FEE_PER_BYTE.0));
-        if tx.fee < min_fee.max(byte_floor) {
+        let min_fee = min_fee.max(byte_floor);
+        // A mint or a collection also pays for state that lives forever (see `crate::nft`).
+        if tx.fee < min_fee.checked_add(Amount(state_fee))? {
             return Err(Error::FeeTooLow);
         }
 
@@ -1476,7 +1525,7 @@ impl ChainState {
                     return Err(Error::ReserveRefused("this sender still holds liquid coins".into()));
                 }
                 // The reserve pays what the transaction costs, not what the sender offers.
-                if tx.fee > min_fee.max(byte_floor) {
+                if tx.fee > min_fee {
                     return Err(Error::ReserveRefused("the reserve pays the minimum fee only".into()));
                 }
                 self.check_reserve(tx.fee, height, now_ms)?;
@@ -1536,6 +1585,7 @@ impl ChainState {
             fee_from_stake: None,
             input_total: Amount(input_total),
             output_total: Amount(output_total),
+            nft_ops,
         })
     }
 
@@ -1563,6 +1613,7 @@ impl ChainState {
             fee_from_stake: None,
             input_total: Amount::ZERO,
             output_total: Amount::ZERO,
+            nft_ops: Vec::new(),
         })
     }
 
@@ -1748,6 +1799,7 @@ impl ChainState {
             fee_from_stake: None,
             input_total: Amount::ZERO,
             output_total: Amount::ZERO,
+            nft_ops: Vec::new(),
         })
     }
 
@@ -1998,6 +2050,7 @@ impl ChainState {
             fee_from_stake: if from_reserve { None } else { Some(*fee_from) },
             input_total: Amount::ZERO,
             output_total: Amount::ZERO,
+            nft_ops: Vec::new(),
         })
     }
 
@@ -2059,6 +2112,7 @@ impl ChainState {
             fee_from_stake: None,
             input_total: Amount::ZERO,
             output_total: Amount::ZERO,
+            nft_ops: Vec::new(),
         })
     }
 
@@ -2175,6 +2229,9 @@ impl ChainState {
         if let Some(op) = &plan.stake_op {
             self.apply_stake_op(plan.sender, op, height, now_ms, &txid)?;
         }
+        if !plan.nft_ops.is_empty() {
+            self.apply_nft(&plan.nft_ops, height, now_ms)?;
+        }
         if tx.kind == TxKind::Attest {
             // Nothing here is a payment: a basic reward that was credited has its own record.
             return Ok(());
@@ -2218,7 +2275,7 @@ impl ChainState {
             return Ok(());
         }
         let amount = match (&tx.kind, &plan.stake_op) {
-            (TxKind::Transfer, _) => Amount(tx.paid_out(&plan.sender)),
+            (TxKind::Transfer, _) | (TxKind::Nft, _) => Amount(tx.paid_out(&plan.sender)),
             (_, Some(StakeOp::Stake { amount, .. })) | (_, Some(StakeOp::Unstake { amount, .. })) | (_, Some(StakeOp::Activate { amount, .. })) => *amount,
             (_, Some(StakeOp::Register { validator })) => validator.stake,
             // A settings change moves no value; its only output is change.
@@ -3044,6 +3101,30 @@ impl ChainState {
         }
     }
 
+    pub(crate) fn put_nft(&mut self, n: Nft) {
+        match &mut self.touched {
+            Some(t) => drop(t.nfts.insert(n.id)),
+            None => drop(self.trees.nft.insert(nft::nft_key(&n.id.0), nft::nft_leaf(&n))),
+        }
+        self.nfts.insert(n.id, n);
+    }
+
+    pub(crate) fn drop_nft(&mut self, id: &Hash32) -> Option<Nft> {
+        match &mut self.touched {
+            Some(t) => drop(t.nfts.insert(*id)),
+            None => drop(self.trees.nft.remove(&nft::nft_key(&id.0))),
+        }
+        self.nfts.remove(id)
+    }
+
+    pub(crate) fn put_collection(&mut self, c: NftCollection) {
+        match &mut self.touched {
+            Some(t) => drop(t.collections.insert(c.id)),
+            None => drop(self.trees.nft.insert(nft::collection_key(&c.id.0), nft::collection_leaf(&c))),
+        }
+        self.collections.insert(c.id, c);
+    }
+
     /// Rebuild the trees from the maps: for genesis, and wherever a state comes from someone else
     /// (a witness inside the proof).
     pub fn rebuild_trees(&mut self) {
@@ -3068,6 +3149,14 @@ impl ChainState {
         self.trees.validator.apply(t.validators.iter().map(|id| (validator_key(id), self.validators.get(id).map(validator_leaf))).collect());
         self.trees.stake.apply(t.stakes.iter().map(|a| (stake_key(a), self.stakes.get(a).map(|s| stake_leaf(a, s)))).collect());
         self.trees.participant.apply(t.participants.iter().map(|id| (*id, self.participants.get(id).map(participant_leaf))).collect());
+        let mut nft_changes: BTreeMap<[u8; 32], Option<Hash32>> = BTreeMap::new();
+        for id in &t.nfts {
+            nft_changes.insert(nft::nft_key(&id.0), self.nfts.get(id).map(nft::nft_leaf));
+        }
+        for id in &t.collections {
+            nft_changes.insert(nft::collection_key(&id.0), self.collections.get(id).map(nft::collection_leaf));
+        }
+        self.trees.nft.apply(nft_changes);
     }
 
     /// A root of trees that are behind their maps would be wrong: never hand one out.
@@ -3084,6 +3173,7 @@ impl ChainState {
             && self.trees.validator.root() == fresh.validator.root()
             && self.trees.stake.root() == fresh.stake.root()
             && self.trees.participant.root() == fresh.participant.root()
+            && self.trees.nft.root() == fresh.nft.root()
     }
 
     /// Everything else in the state: the chain's identity and protocol, the reserve and its
@@ -3144,7 +3234,17 @@ impl ChainState {
             self.epoch_blocks,
             self.epoch_ms,
         );
-        state_hash::leaf(b"wok/globals/v2", &bincode::serialize(&(globals, identity, participation)).expect("globals"))
+        // Protocol 4 added the NFT tree and its counters. Blocks of protocol 3 must still hash to
+        // the root they were produced under, so the new leaf is used only from the fork on.
+        if self.protocol >= 4 {
+            let nfts = (&self.trees.nft.root(), &self.nft_creators, &self.collection_creators);
+            state_hash::leaf(
+                b"wok/globals/v3",
+                &bincode::serialize(&(globals, identity, participation, nfts)).expect("globals"),
+            )
+        } else {
+            state_hash::leaf(b"wok/globals/v2", &bincode::serialize(&(globals, identity, participation)).expect("globals"))
+        }
     }
 
     /// Remove node-local records older than the body window.

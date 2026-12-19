@@ -22,6 +22,7 @@ pub mod hash;
 pub mod keys;
 pub mod memo;
 pub mod mnemonic;
+pub mod nft;
 pub mod participation;
 pub mod sparse;
 pub mod state;
@@ -37,11 +38,13 @@ pub use error::{Error, Result};
 pub use hash::{merkle_root, Hash32};
 pub use keys::{PublicKeyBundle, SignatureBytes, WalletKeys};
 pub use mnemonic::SeedPhrase;
+pub use nft::{Listing, MintRequest, Nft, NftCollection};
 pub use state::{ChainState, CommitteeMember, KeyPolicy, OutPoint, TxRecord, Utxo};
 pub use tx::{Action, FeeSource, Input, Output, Release, Tx, TxKind};
 
-/// The consensus protocol this release runs. The chain starts on protocol 3
-/// (1 and 2 ran only on test networks, before one proof covered the chain from genesis). Every later hard fork
+/// The consensus protocol this release runs. Protocol 4 adds native NFTs (`crate::nft`).
+/// A chain born on protocol 3 (1 and 2 ran only on test networks, before one proof covered the
+/// chain from genesis) forks to 4 when the first protocol-4 block is certified. Every later hard fork
 /// raises it by one, and it is written as the version of every header and transaction this
 /// release produces (and announced at the handshake). How a fork rolls out, for every fork:
 ///
@@ -60,7 +63,7 @@ pub use tx::{Action, FeeSource, Input, Output, Release, Tx, TxKind};
 ///   never enough.
 /// - The fork is complete one body window (30 days) later, when no node holds a transaction of
 ///   the older protocol any more (archive nodes drop them too); wallets count down to it.
-pub const PROTOCOL: u16 = 3;
+pub const PROTOCOL: u16 = 4;
 /// Main network id, mixed into every address and every signed message.
 pub const NETWORK_MAIN: u8 = 1;
 /// Test network id. Wallets on a different id can never talk to the main network by accident.

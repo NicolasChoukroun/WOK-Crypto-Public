@@ -741,3 +741,248 @@ pub fn build_attest(state: &ChainState, id: [u8; 32], reveal: crate::Hash32) -> 
     tx.action = Some(Action::Attest { id, epoch: state.epoch, checkpoint: state.epoch_checkpoint(), reveal });
     tx
 }
+
+// ------------------------------------------------------------------ native NFTs (protocol 4)
+
+/// The minimum fee of an NFT transaction: the ordinary fee for its size (and its payment, if any)
+/// plus the state fee a mint or a collection pays once.
+#[allow(clippy::too_many_arguments)]
+fn nft_tx(
+    state: &ChainState,
+    keys: &WalletKeys,
+    from: &Address,
+    action: Action,
+    fee_base: Amount,
+    payments: Vec<Output>,
+    state_fee: Amount,
+    height: u64,
+    now_ms: u64,
+) -> Result<Tx> {
+    let mut tx = Tx::new(TxKind::Nft, state.network);
+    tx.valid_until_height = height + 120;
+    tx.action = Some(action);
+    let signers = Signers::ordinary(state, from, now_ms);
+    if signers.recovery && !keys.has_recovery() {
+        return Err(Error::KeyFrozen);
+    }
+    tx.set_sender(keys)?;
+    let sent: u64 = payments.iter().map(|o| o.amount.0).sum();
+    let returned = 1 + payments.iter().filter(|o| o.address == *from).count();
+    let fee_at = |tx: &Tx| -> Amount {
+        let base = consensus::fee_for(fee_base, tx.signed_size(signers.spend, signers.recovery), false);
+        Amount(base.0.saturating_add(state_fee.0))
+    };
+    let mut fee = fee_at(&tx);
+    loop {
+        tx.inputs.clear();
+        let chosen = pick_inputs(state, from, Amount(sent).checked_add(fee)?, returned, now_ms)?;
+        add_inputs(&mut tx, &chosen);
+        let inputs = input_sum(state, &tx);
+        if inputs < sent.saturating_add(fee.0) {
+            return Err(Error::InsufficientInputs);
+        }
+        let rest = inputs - sent - fee.0;
+        tx.outputs = payments.clone();
+        if rest > 0 {
+            tx.outputs.push(Output::immediate(*from, Amount(rest)));
+        }
+        tx.fee = fee;
+        let next = fee_at(&tx);
+        if next <= fee {
+            break;
+        }
+        // A larger input or the change output grew the transaction; price it and try again.
+        fee = next;
+    }
+    sign_ordinary(state, &mut tx, keys, from, now_ms)?;
+    Ok(tx)
+}
+
+/// Create a collection (`Action::CreateCollection`) and pay its state fee.
+#[allow(clippy::too_many_arguments)]
+pub fn build_nft_create_collection(
+    state: &ChainState,
+    keys: &WalletKeys,
+    from: &Address,
+    name: &str,
+    description: &str,
+    cover_hash: crate::Hash32,
+    max_supply: u64,
+    open_mint: bool,
+    mint_price: Amount,
+    height: u64,
+    now_ms: u64,
+) -> Result<Tx> {
+    // The record's size does not depend on the value of its id or height: a zero id prices it.
+    let provisional = crate::nft::NftCollection {
+        id: crate::Hash32::ZERO,
+        creator: *from,
+        name: name.to_string(),
+        description: description.to_string(),
+        cover_hash,
+        max_supply,
+        minted: 0,
+        open_mint,
+        mint_price,
+        created_height: height,
+    };
+    let state_fee = crate::nft::collection_fee_for(&provisional);
+    let action = Action::CreateCollection {
+        name: name.to_string(),
+        description: description.to_string(),
+        cover_hash,
+        max_supply,
+        open_mint,
+        mint_price,
+    };
+    nft_tx(state, keys, from, action, Amount::ZERO, Vec::new(), state_fee, height, now_ms)
+}
+
+/// Mint one token (`Action::MintNft`). Its id is the id of the returned transaction. In an open
+/// collection with a mint price, the price is paid to the creator in the same transaction.
+#[allow(clippy::too_many_arguments)]
+pub fn build_nft_mint(
+    state: &ChainState,
+    keys: &WalletKeys,
+    from: &Address,
+    collection: Option<crate::Hash32>,
+    title: &str,
+    description: &str,
+    pointer: &str,
+    content_hash: crate::Hash32,
+    content_size: u64,
+    media_type: &str,
+    transferable: bool,
+    royalty_bps: u16,
+    royalty_to: Address,
+    height: u64,
+    now_ms: u64,
+) -> Result<Tx> {
+    let mut payments = Vec::new();
+    let mut fee_base = Amount::ZERO;
+    if let Some(cid) = &collection {
+        let c = state.collections.get(cid).ok_or_else(|| Error::Invalid("unknown collection".into()))?;
+        if c.open_mint && c.mint_price != Amount::ZERO && *from != c.creator {
+            payments.push(Output::immediate(c.creator, c.mint_price));
+            fee_base = c.mint_price;
+        }
+    }
+    let provisional = crate::nft::Nft {
+        id: crate::Hash32::ZERO,
+        owner: *from,
+        creator: *from,
+        collection,
+        serial: 0,
+        title: title.to_string(),
+        description: description.to_string(),
+        content_hash,
+        content_size,
+        media_type: media_type.to_string(),
+        pointer: pointer.to_string(),
+        transferable,
+        royalty_bps,
+        royalty_to,
+        minted_height: height,
+        updated_height: 0,
+        listing: None,
+    };
+    let state_fee = crate::nft::nft_fee_for(&provisional);
+    let action = Action::MintNft {
+        title: title.to_string(),
+        description: description.to_string(),
+        pointer: pointer.to_string(),
+        content_hash,
+        content_size,
+        media_type: media_type.to_string(),
+        collection,
+        transferable,
+        royalty_bps,
+        royalty_to,
+    };
+    nft_tx(state, keys, from, action, fee_base, payments, state_fee, height, now_ms)
+}
+
+pub fn build_nft_transfer(
+    state: &ChainState,
+    keys: &WalletKeys,
+    from: &Address,
+    id: crate::Hash32,
+    to: &Address,
+    height: u64,
+    now_ms: u64,
+) -> Result<Tx> {
+    nft_tx(state, keys, from, Action::TransferNft { id, to: *to }, Amount::ZERO, Vec::new(), Amount::ZERO, height, now_ms)
+}
+
+pub fn build_nft_list(
+    state: &ChainState,
+    keys: &WalletKeys,
+    from: &Address,
+    id: crate::Hash32,
+    price: Amount,
+    expires_height: u64,
+    height: u64,
+    now_ms: u64,
+) -> Result<Tx> {
+    nft_tx(
+        state,
+        keys,
+        from,
+        Action::ListNft { id, price, expires_height },
+        Amount::ZERO,
+        Vec::new(),
+        Amount::ZERO,
+        height,
+        now_ms,
+    )
+}
+
+pub fn build_nft_unlist(state: &ChainState, keys: &WalletKeys, from: &Address, id: crate::Hash32, height: u64, now_ms: u64) -> Result<Tx> {
+    nft_tx(state, keys, from, Action::UnlistNft { id }, Amount::ZERO, Vec::new(), Amount::ZERO, height, now_ms)
+}
+
+/// Buy a listed token. The outputs pay the seller (price less the royalty) and the royalty address;
+/// the fee and the price come from the buyer's coins.
+pub fn build_nft_buy(state: &ChainState, keys: &WalletKeys, from: &Address, id: crate::Hash32, height: u64, now_ms: u64) -> Result<Tx> {
+    let n = state.nfts.get(&id).ok_or_else(|| Error::Invalid("unknown NFT".into()))?;
+    let listing = n.listing.clone().ok_or_else(|| Error::Invalid("this token is not for sale".into()))?;
+    let price = listing.price;
+    let royalty = if n.royalty_bps > 0 && n.royalty_to != n.owner {
+        crate::nft::royalty_of(price, n.royalty_bps)
+    } else {
+        Amount::ZERO
+    };
+    let mut payments = Vec::new();
+    payments.push(Output::immediate(n.owner, Amount(price.0 - royalty.0)));
+    if royalty.0 > 0 && n.royalty_to != *from {
+        payments.push(Output::immediate(n.royalty_to, royalty));
+    }
+    nft_tx(state, keys, from, Action::BuyNft { id }, price, payments, Amount::ZERO, height, now_ms)
+}
+
+pub fn build_nft_update(
+    state: &ChainState,
+    keys: &WalletKeys,
+    from: &Address,
+    id: crate::Hash32,
+    description: &str,
+    pointer: &str,
+    height: u64,
+    now_ms: u64,
+) -> Result<Tx> {
+    nft_tx(
+        state,
+        keys,
+        from,
+        Action::UpdateNft { id, description: description.to_string(), pointer: pointer.to_string() },
+        Amount::ZERO,
+        Vec::new(),
+        Amount::ZERO,
+        height,
+        now_ms,
+    )
+}
+
+pub fn build_nft_destroy(state: &ChainState, keys: &WalletKeys, from: &Address, id: crate::Hash32, height: u64, now_ms: u64) -> Result<Tx> {
+    nft_tx(state, keys, from, Action::DestroyNft { id }, Amount::ZERO, Vec::new(), Amount::ZERO, height, now_ms)
+}

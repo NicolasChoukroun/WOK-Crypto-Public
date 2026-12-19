@@ -32,6 +32,10 @@ pub enum TxKind {
     /// An epoch STARK claiming its bounty (`Action::EpochProof`). No inputs, no keys, no fee:
     /// the proof itself is the credential, and the reward address is inside it.
     Prove = 6,
+    /// A native NFT operation (protocol 4): one of the `CreateCollection` / `MintNft` /
+    /// `TransferNft` / `ListNft` / `UnlistNft` / `BuyNft` / `UpdateNft` / `DestroyNft` actions.
+    /// Inputs pay the fee (and any price), change returns to the sender. See `crate::nft`.
+    Nft = 7,
 }
 
 impl TxKind {
@@ -47,6 +51,7 @@ impl TxKind {
             4 => TxKind::Attest,
             5 => TxKind::Policy,
             6 => TxKind::Prove,
+            7 => TxKind::Nft,
             other => return Err(Error::UnknownKind(other)),
         })
     }
@@ -215,6 +220,43 @@ pub enum Action {
     /// Move `amount` of the sender's participation stake (which has no validator and no vote) into
     /// a delegation to `validator`, at once and without unbonding.
     Activate { validator: [u8; 32], amount: Amount },
+    // ---- native NFTs (protocol 4, `crate::nft`). Only in a `TxKind::Nft` transaction.
+    /// Create a collection. `open_mint`: anyone may mint at `mint_price` (paid to the creator);
+    /// otherwise only the creator mints, and `mint_price` must be zero.
+    CreateCollection {
+        name: String,
+        description: String,
+        cover_hash: crate::hash::Hash32,
+        max_supply: u64,
+        open_mint: bool,
+        mint_price: Amount,
+    },
+    /// Mint one token; its id is this transaction's id. `collection` names the series (if any).
+    MintNft {
+        title: String,
+        description: String,
+        pointer: String,
+        content_hash: crate::hash::Hash32,
+        content_size: u64,
+        media_type: String,
+        collection: Option<crate::hash::Hash32>,
+        transferable: bool,
+        royalty_bps: u16,
+        royalty_to: Address,
+    },
+    /// Give the token to another address. Clears any listing.
+    TransferNft { id: crate::hash::Hash32, to: Address },
+    /// Offer the token at a fixed price until `expires_height` (0: no expiry).
+    ListNft { id: crate::hash::Hash32, price: Amount, expires_height: u64 },
+    /// Withdraw the listing.
+    UnlistNft { id: crate::hash::Hash32 },
+    /// Buy the listed token. The outputs pay the seller (price less royalty) and the royalty
+    /// address; the rest is change. The price is final: no escrow, no reclaim.
+    BuyNft { id: crate::hash::Hash32 },
+    /// Creator only: replace the description and the pointer hint.
+    UpdateNft { id: crate::hash::Hash32, description: String, pointer: String },
+    /// Owner only: delete the record.
+    DestroyNft { id: crate::hash::Hash32 },
 }
 
 /// One wallet being enrolled: where its rewards go, and the end of its hash chain.
