@@ -669,6 +669,7 @@ fn a_protocol_3_chain_forks_to_4_with_the_first_protocol_4_block() {
     let k = founder();
     let a = addr(&k);
     let mut tx = Tx::new(TxKind::Nft, NETWORK_DEV);
+    tx.genesis = state.genesis_hash;
     assert_eq!(tx.version, 4);
     tx.action = Some(Action::CreateCollection {
         name: "Crystalis".into(),

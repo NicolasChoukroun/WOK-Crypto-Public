@@ -128,6 +128,29 @@ mod tests {
         assert_eq!(s.words().len(), 24);
     }
 
+    /// WOK-49: a fixed vector ties a recovery phrase to its addresses and keys. If a crypto
+    /// library update ever changed key derivation, this fails before a wallet or a genesis
+    /// allocation does. Captured from the pinned crates (ml-dsa =0.1.3, ml-kem =0.2.3).
+    #[test]
+    fn recovery_phrase_to_address_vectors() {
+        use crate::{AddressKind, NETWORK_MAIN};
+        let s = SeedPhrase::from_words(VECTOR).unwrap();
+        let legacy = s.derive(0);
+        let direct = legacy.address(NETWORK_MAIN, AddressKind::Direct).encode();
+        let escrow = legacy.address(NETWORK_MAIN, AddressKind::Escrow).encode();
+        let two = WalletKeys::from_seeds(s.spend_seed(0), s.recovery_seed(0));
+        let direct_two = two.address(NETWORK_MAIN, AddressKind::Direct).encode();
+        let spend_pk = crate::Hash32::of(&legacy.public().spend_pk).to_hex();
+        let recovery_pk = crate::Hash32::of(&legacy.public().recovery_pk).to_hex();
+        let sig = crate::Hash32::of(&legacy.sign_spend(crate::CTX_TX, b"wok test vector").unwrap()).to_hex();
+        assert_eq!(direct, "wok1qrqnpxwksgwlxs3xs6jtveaxyqjzg9j5wdt472clzaak9r6x5eu77e4pnlk");
+        assert_eq!(escrow, "wok1q8gjceqczgzzc23se2pvvx2uxs57zeyq7z0ewxpe3yr2ujv0p04w65yzdvz");
+        assert_eq!(direct_two, "wok1qrqnpxwksgwlxs3xs6jtveaxyqjzg9j5wdt472clzaak9r6x5eu77e4pnlk");
+        assert_eq!(spend_pk, "798fccf4900d3393dc74e9af731f0cb32bdff4b1d80eb91425da2317e094875d");
+        assert_eq!(recovery_pk, "5127d042a70863603bd74740bddd1fb35a7ed642eaa5b78b1d92041f6357939f");
+        assert_eq!(sig, "ae5c63b32ddc65e211f6e83df0b8cede35913a00e0e900af4558a354885ff590");
+    }
+
     #[test]
     fn rejects_bad_phrases() {
         assert!(SeedPhrase::from_words("abandon abandon abandon").is_err());

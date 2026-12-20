@@ -191,13 +191,17 @@ pub enum Action {
     EpochProof { claim: crate::epoch_proof::EpochClaim, receipt: Vec<u8> },
     /// A staking action paid from stake, for an address whose coins are all bonded: without it,
     /// an address with nothing liquid could never unstake or turn restaking off. A `Delegate`
-    /// with no inputs and no outputs, signed by `address` like any spend. `action` is `Unstake`,
-    /// `UnstakePart`, `Activate`, `SetCompound` or `ProverOptIn`. The fee comes out of the delegation to
+    /// with no inputs and no outputs, signed by `address` like any spend. `action` is an
+    /// `Unstake`, `UnstakePart`, `Activate`, `SetCompound` or `ProverOptIn`. The fee comes out of the delegation to
     /// `fee_from` (for an unstake or an activation, out of the amount moved).
     ///
     /// It spends no output, so nothing else would stop it from being sent twice: `nonce` must
     /// equal the address's counter (`Stake::nonce`), which every such action raises by one.
-    FromStake { address: Address, nonce: u64, fee_from: [u8; 32], action: Box<Action> },
+    ///
+    /// The inner action has its own non-recursive type ([`StakeAction`]): an `Action` holding
+    /// another `Action` let a hostile frame nest to any depth and exhaust the decoder's stack
+    /// while decoding, before any check ran (WOK-01).
+    FromStake { address: Address, nonce: u64, fee_from: [u8; 32], action: StakeAction },
     /// Let a validator key register (or take the permission back before it has). Only the chain's
     /// registrar (`GenesisSpec::registrar`) may send it, in a `Policy` transaction.
     Admit { validator: [u8; 32], on: bool },
@@ -259,6 +263,42 @@ pub enum Action {
     DestroyNft { id: crate::hash::Hash32 },
 }
 
+/// The actions a stake-paid `Action::FromStake` may carry. A separate, flat type: `Action` no
+/// longer contains itself, so decoding a frame from anyone cannot recurse without bound.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StakeAction {
+    Unstake { validator: [u8; 32] },
+    UnstakePart { validator: [u8; 32], amount: Amount },
+    Activate { validator: [u8; 32], amount: Amount },
+    SetCompound { on: bool },
+    ProverOptIn { on: bool },
+}
+
+impl StakeAction {
+    /// The same action as a plain `Action`, for code that handles both forms.
+    pub fn to_action(&self) -> Action {
+        match self {
+            StakeAction::Unstake { validator } => Action::Unstake { validator: *validator },
+            StakeAction::UnstakePart { validator, amount } => Action::UnstakePart { validator: *validator, amount: *amount },
+            StakeAction::Activate { validator, amount } => Action::Activate { validator: *validator, amount: *amount },
+            StakeAction::SetCompound { on } => Action::SetCompound { on: *on },
+            StakeAction::ProverOptIn { on } => Action::ProverOptIn { on: *on },
+        }
+    }
+
+    /// The stake-paid form of `action`, when it is one of the actions that may be paid from stake.
+    pub fn from_action(action: &Action) -> Option<StakeAction> {
+        Some(match action {
+            Action::Unstake { validator } => StakeAction::Unstake { validator: *validator },
+            Action::UnstakePart { validator, amount } => StakeAction::UnstakePart { validator: *validator, amount: *amount },
+            Action::Activate { validator, amount } => StakeAction::Activate { validator: *validator, amount: *amount },
+            Action::SetCompound { on } => StakeAction::SetCompound { on: *on },
+            Action::ProverOptIn { on } => StakeAction::ProverOptIn { on: *on },
+            _ => return None,
+        })
+    }
+}
+
 /// One wallet being enrolled: where its rewards go, and the end of its hash chain.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JoinEntry {
@@ -273,6 +313,11 @@ pub struct Tx {
     /// The network the transaction is valid on. Signed, so a testnet transaction can never be
     /// replayed against the main network.
     pub network: u8,
+    /// The chain's identity (`GenesisSpec::hash`), signed: a transaction signed on one chain is
+    /// refused on another even when both use the same network number and keys (WOK-34). Matters
+    /// for the transactions that spend no coin: a stake-paid action, a pre-signed freeze, an
+    /// attestation.
+    pub genesis: Hash32,
     /// `keys[0]` is the sender's key bundle: every input belongs to its address. A second bundle
     /// appears only when an action proves ownership of another address.
     pub keys: Vec<PublicKeyBundle>,
@@ -298,6 +343,7 @@ impl Tx {
             version: PROTOCOL,
             kind,
             network,
+            genesis: Hash32::ZERO,
             keys: Vec::new(),
             inputs: Vec::new(),
             outputs: Vec::new(),

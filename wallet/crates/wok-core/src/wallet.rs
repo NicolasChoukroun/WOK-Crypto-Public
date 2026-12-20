@@ -9,6 +9,7 @@ use crate::address::Address;
 use crate::amount::Amount;
 use crate::consensus::{self, COOLOFF_SECS, MAX_INPUTS};
 use crate::error::{Error, Result};
+use crate::hash::Hash32;
 use crate::keys::{IdentityKey, WalletKeys};
 use crate::state::{ChainState, OutPoint, Utxo};
 use crate::tx::{Action, FeeSource, Input, Output, Tx, TxKind};
@@ -262,6 +263,7 @@ fn build_transfer_inner(
     // the same way here, so consolidation is not 50x more expensive than the chain requires.
     let fee_base = if to == from { Amount::ZERO } else { amount };
     let mut tx = Tx::new(TxKind::Transfer, state.network);
+    tx.genesis = state.genesis_hash;
     tx.valid_until_height = height + 120;
     let mut out = if escrow { Output::escrowed(*to, amount, *from) } else { Output::immediate(*to, amount) };
     out.memo = memo;
@@ -355,6 +357,9 @@ pub fn bump_fee(
     if tx.fee < min {
         return Err(Error::FeeTooLow);
     }
+    if tx.fee > consensus::max_fee(min) {
+        return Err(Error::FeeTooHigh);
+    }
     sign_ordinary(state, &mut tx, keys, from, now_ms)?;
     Ok(tx)
 }
@@ -370,6 +375,7 @@ pub fn build_reclaim(
     _now_ms: u64,
 ) -> Result<Tx> {
     let mut tx = Tx::new(TxKind::Reclaim, state.network);
+    tx.genesis = state.genesis_hash;
     tx.valid_until_height = height + 120;
     tx.set_sender(keys)?;
     let mut total = 0u64;
@@ -405,6 +411,7 @@ pub fn build_rotate(state: &ChainState, keys: &WalletKeys, from: &Address, to: &
     for utxos in spendable(state, from, now_ms).chunks(MAX_INPUTS) {
         let total: u64 = utxos.iter().map(|u| u.output.amount.0).sum();
         let mut tx = Tx::new(TxKind::Rotate, state.network);
+        tx.genesis = state.genesis_hash;
         tx.valid_until_height = height + 120;
         tx.set_sender(keys)?;
         add_inputs(&mut tx, utxos);
@@ -438,6 +445,7 @@ pub fn build_consolidate(state: &ChainState, keys: &WalletKeys, from: &Address, 
         }
         let total: u64 = utxos.iter().map(|u| u.output.amount.0).sum();
         let mut tx = Tx::new(TxKind::Transfer, state.network);
+        tx.genesis = state.genesis_hash;
         tx.valid_until_height = height + 120;
         tx.set_sender(keys)?;
         add_inputs(&mut tx, utxos);
@@ -459,6 +467,7 @@ pub fn build_consolidate(state: &ChainState, keys: &WalletKeys, from: &Address, 
 
 fn policy_tx(state: &ChainState, keys: &WalletKeys, from: &Address, action: Action, height: u64, now_ms: u64) -> Result<Tx> {
     let mut tx = Tx::new(TxKind::Policy, state.network);
+    tx.genesis = state.genesis_hash;
     tx.valid_until_height = height + 120;
     tx.action = Some(action);
     settle_fee(state, &mut tx, keys, from, Amount::ZERO, Amount::ZERO, false, Signers::RECOVERY, now_ms)?;
@@ -501,6 +510,7 @@ pub fn build_trust_self(
     now_ms: u64,
 ) -> Result<Tx> {
     let mut tx = Tx::new(TxKind::Policy, state.network);
+    tx.genesis = state.genesis_hash;
     tx.valid_until_height = height + 120;
     let own_ref = {
         // The proof key must be in `keys[]` before the txid is fixed.
@@ -514,10 +524,28 @@ pub fn build_trust_self(
     Ok(tx)
 }
 
+/// A freeze paid from the address's own liquid coins with its recovery key (WOK-42): the form
+/// that still works when the fee reserve cannot pay (empty reserve, block or day allowance used
+/// up). Spends ordinary outputs of `address` and freezes it in the same transaction.
+pub fn build_freeze_paid(state: &ChainState, keys: &WalletKeys, address: &Address, height: u64, now_ms: u64) -> Result<Tx> {
+    let mut tx = Tx::new(TxKind::Policy, state.network);
+    tx.genesis = state.genesis_hash;
+    tx.valid_until_height = height + 120;
+    tx.set_sender(keys)?;
+    let key_ref = tx.ensure_key(keys)?;
+    tx.action = Some(Action::Freeze { address: *address, key_ref, sig: Vec::new() });
+    settle_fee(state, &mut tx, keys, address, Amount::ZERO, Amount::ZERO, false, Signers::RECOVERY, now_ms)?;
+    tx.sign_recovery(keys)?;
+    tx.sign_action(keys)?;
+    Ok(tx)
+}
+
 /// A pre-signed freeze for a watchtower: no inputs, fee from the reserve, recovery signature
-/// inside the action. Valid at any height (no expiry) and refused once the address is frozen.
-pub fn build_freeze_presigned(network: u8, keys: &WalletKeys, address: &Address) -> Result<Tx> {
+/// inside the action. Valid at any height of its chain (no expiry; bound to the genesis hash,
+/// WOK-34) and refused once the address is frozen.
+pub fn build_freeze_presigned(network: u8, genesis: Hash32, keys: &WalletKeys, address: &Address) -> Result<Tx> {
     let mut tx = Tx::new(TxKind::Policy, network);
+    tx.genesis = genesis;
     let key_ref = tx.ensure_key(keys)?;
     tx.action = Some(Action::Freeze { address: *address, key_ref, sig: Vec::new() });
     tx.fee_source = FeeSource::Reserve;
@@ -538,9 +566,17 @@ fn delegate_tx(
     now_ms: u64,
 ) -> Result<Tx> {
     let mut tx = Tx::new(TxKind::Delegate, state.network);
+    tx.genesis = state.genesis_hash;
     tx.valid_until_height = height + 120;
+    // Staking counts against the global daily cap unless the recovery key co-signs it (WOK-18).
+    // When the caller holds the recovery key, co-sign staking actions so a large stake is the
+    // deliberate act of the owner; a compromised spend key alone cannot move past the cap.
+    let stakes = matches!(action, Action::Stake { .. } | Action::Register { .. } | Action::Activate { .. });
+    let mut signers = Signers::ordinary(state, from, now_ms);
+    if stakes && keys.has_recovery() {
+        signers.recovery = true;
+    }
     tx.action = Some(action);
-    let signers = Signers::ordinary(state, from, now_ms);
     settle_fee(state, &mut tx, keys, from, stake, stake, false, signers, now_ms)?;
     // Return everything above stake + fee as explicit change, so exactly `stake` is bonded.
     let inputs = input_sum(state, &tx);
@@ -560,7 +596,14 @@ fn delegate_tx(
     if let Some(identity) = identity {
         tx.sign_register(identity)?;
     }
-    sign_ordinary(state, &mut tx, keys, from, now_ms)?;
+    if signers.recovery {
+        if !keys.has_recovery() {
+            return Err(Error::KeyFrozen);
+        }
+        tx.sign_both(keys)?;
+    } else {
+        tx.sign_spend(keys)?;
+    }
     Ok(tx)
 }
 
@@ -631,11 +674,14 @@ pub fn build_from_stake(
         return Err(Error::KeyFrozen);
     }
     let mut tx = Tx::new(TxKind::Delegate, state.network);
+    tx.genesis = state.genesis_hash;
     tx.valid_until_height = height + 120;
     tx.set_sender(keys)?;
     let turning_off = matches!(action, Action::SetCompound { on: false });
+    let stake_action = crate::tx::StakeAction::from_action(&action)
+        .ok_or_else(|| Error::Invalid("this action cannot be paid from stake".into()))?;
     tx.action =
-        Some(Action::FromStake { address: *from, nonce: rec.nonce, fee_from: [0; 32], action: Box::new(action) });
+        Some(Action::FromStake { address: *from, nonce: rec.nonce, fee_from: [0; 32], action: stake_action });
     tx.fee = fee_at_size(&tx, Amount::ZERO, false, signers);
     let source = match fee_from {
         Some(v) => v,
@@ -696,6 +742,7 @@ pub fn build_prover_opt_in(state: &ChainState, keys: &WalletKeys, from: &Address
 /// A validator's heartbeat for the current epoch, signed with its identity key. No inputs, no fee.
 pub fn build_heartbeat(state: &ChainState, identity: &crate::keys::IdentityKey) -> Result<Tx> {
     let mut tx = Tx::new(TxKind::Attest, state.network);
+    tx.genesis = state.genesis_hash;
     tx.valid_until_height = state.height + 1_000;
     tx.action = Some(Action::Heartbeat { validator: identity.id(), epoch: state.epoch, sig: Vec::new() });
     let msg = crate::tx::signing_message(&tx.txid());
@@ -725,6 +772,7 @@ pub fn build_activate(
 /// A validator's batch of enrolments for the current epoch, signed with its identity key.
 pub fn build_join(state: &ChainState, identity: &IdentityKey, entries: Vec<crate::tx::JoinEntry>) -> Result<Tx> {
     let mut tx = Tx::new(TxKind::Attest, state.network);
+    tx.genesis = state.genesis_hash;
     tx.valid_until_height = state.height + 1_000;
     tx.action = Some(Action::Join { witness: identity.id(), epoch: state.epoch, entries, sig: Vec::new() });
     let signature = identity.sign(crate::CTX_ATTEST, &crate::tx::signing_message(&tx.txid()))?;
@@ -737,6 +785,7 @@ pub fn build_join(state: &ChainState, identity: &IdentityKey, entries: Vec<crate
 /// A wallet's attestation for the current epoch. `reveal` is its hash chain's value for that epoch.
 pub fn build_attest(state: &ChainState, id: [u8; 32], reveal: crate::Hash32) -> Tx {
     let mut tx = Tx::new(TxKind::Attest, state.network);
+    tx.genesis = state.genesis_hash;
     tx.valid_until_height = state.height + 1_000;
     tx.action = Some(Action::Attest { id, epoch: state.epoch, checkpoint: state.epoch_checkpoint(), reveal });
     tx
@@ -759,6 +808,7 @@ fn nft_tx(
     now_ms: u64,
 ) -> Result<Tx> {
     let mut tx = Tx::new(TxKind::Nft, state.network);
+    tx.genesis = state.genesis_hash;
     tx.valid_until_height = height + 120;
     tx.action = Some(action);
     let signers = Signers::ordinary(state, from, now_ms);

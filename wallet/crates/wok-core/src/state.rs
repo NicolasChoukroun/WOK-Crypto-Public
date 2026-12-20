@@ -26,7 +26,7 @@ use crate::nft::{self, Nft, NftCollection, NftOp};
 use crate::state_hash;
 use crate::keys::{verify_with, PublicKeyBundle};
 use crate::participation::{leads_to, participant_id, EpochPayout, Participant, PARTICIPATION};
-use crate::tx::{Action, FeeSource, Output, Release, Tx, TxKind};
+use crate::tx::{Action, FeeSource, Output, Release, StakeAction, Tx, TxKind};
 use crate::CTX_TX;
 
 const DAY_MS: u64 = 86_400_000;
@@ -1099,6 +1099,12 @@ impl ChainState {
         if tx.network != self.network {
             return Err(Error::UnknownNetwork(tx.network));
         }
+        // The chain's identity is signed with the transaction (WOK-34): a stake-paid action, a
+        // pre-signed freeze or an attestation cannot be replayed on another chain with the same
+        // network number.
+        if tx.genesis != self.genesis_hash {
+            return Err(Error::Genesis("this transaction was signed for another chain".into()));
+        }
         if tx.inputs.len() > MAX_INPUTS || tx.outputs.len() > MAX_OUTPUTS || tx.keys.len() > 2 {
             return Err(Error::Invalid("too many inputs, outputs or keys".into()));
         }
@@ -1450,6 +1456,16 @@ impl ChainState {
                     }
                     _ => return Err(Error::Invalid("wrong action for a delegate".into())),
                 }
+                // Staking moves liquid coins out of reach of the daily caps' protection (a stolen
+                // spend key could lock the whole balance, or get it slashed, WOK-18). Staked value
+                // counts against the rolling global cap like a payment; a transaction that carries
+                // the recovery signature is the owner's own deliberate act and is not capped.
+                if staked > 0 && tx.recovery_sig.is_none() {
+                    policy.spent.add_global(now_ms, Amount(staked));
+                    if policy.spent_global(now_ms) > policy.global_cap.0 {
+                        return Err(Error::GlobalCap);
+                    }
+                }
                 fee_base = staked;
             }
             TxKind::Policy => {
@@ -1559,6 +1575,10 @@ impl ChainState {
         if tx.fee < min_fee.checked_add(Amount(state_fee))? {
             return Err(Error::FeeTooLow);
         }
+        // A fee has an upper bound as well as a floor (WOK-06): honest wallets pay the minimum.
+        if tx.fee > consensus::max_fee(min_fee.checked_add(Amount(state_fee))?) {
+            return Err(Error::FeeTooHigh);
+        }
 
         // Who pays the fee. `Reserve` is the sanctioned anti-stall path: a sender with nothing
         // liquid left at all, whose transaction moves its last coins exactly.
@@ -1585,6 +1605,19 @@ impl ChainState {
                 tx.fee.0
             }
         };
+
+        // A fee above the minimum is a spend like any other against the rolling global cap: honest
+        // transactions pay the minimum and are unaffected, while a stolen key cannot burn a whole
+        // balance as "extra fee" beyond the daily cap, nor as a capped-up one (WOK-06). A fee
+        // paid by the reserve is not the sender's spend, and the recovery signature is the owner's
+        // own deliberate act.
+        let minimum_with_state = min_fee.checked_add(Amount(state_fee))?;
+        if from_reserve == 0 && tx.fee > minimum_with_state && tx.recovery_sig.is_none() {
+            policy.spent.add_global(now_ms, Amount(tx.fee.0 - minimum_with_state.0));
+            if policy.spent_global(now_ms) > policy.global_cap.0 {
+                return Err(Error::GlobalCap);
+            }
+        }
 
         if input_total.saturating_add(from_reserve) < output_total.saturating_add(tx.fee.0).saturating_add(staked) {
             return Err(Error::InsufficientInputs);
@@ -1834,6 +1867,11 @@ impl ChainState {
             }
         }
         let images: Vec<[u32; 8]> = self.proof_images.iter().copied().collect();
+        // On the main network the accepted programs come from the chain's own record, never from
+        // the verifier's compiled-in default (WOK-10).
+        if self.network == crate::NETWORK_MAIN && images.is_empty() {
+            return Err(Error::Invalid("this chain lists no accepted epoch-proof program".into()));
+        }
         crate::epoch_proof::verify_with_installed(claim, receipt, &images)?;
         Ok(SpendPlan {
             sender: claim.reward_to,
@@ -1890,14 +1928,31 @@ impl ChainState {
             let closed = current_epoch - 1;
             // Set by the first block of every epoch, the genesis epoch's included.
             let start = self.epoch_opening;
-            // Drawn among volunteers that still hold the minimum stake.
-            let drawable: Vec<Address> = self.provers.iter().filter(|a| self.stake_of(a) >= MIN_PROVER_STAKE).copied().collect();
+            // Drawn among volunteers that still hold the minimum stake. The draw mixes the digest
+            // of the header that just closed the epoch (not known before that block exists, so
+            // the result cannot be predicted or steered, WOK-40) and is weighted by stake (so
+            // splitting one stake over several addresses gains nothing).
+            let drawable: Vec<(Address, u64)> = self
+                .provers
+                .iter()
+                .filter(|a| self.stake_of(a) >= MIN_PROVER_STAKE)
+                .map(|a| (*a, self.stake_of(a).0))
+                .collect();
             let designated = if drawable.is_empty() {
                 None
             } else {
-                let t = Hash32::tagged(b"wok/prover-of-the-day", &[&self.epoch_seed.0, &closed.to_le_bytes()]);
-                let i = u64::from_le_bytes(t.0[..8].try_into().expect("8 bytes")) % drawable.len() as u64;
-                Some(drawable[i as usize])
+                let t = Hash32::tagged(b"wok/prover-of-the-day/v2", &[&self.epoch_seed.0, &closed.to_le_bytes(), &closing_header.0]);
+                let total: u128 = drawable.iter().map(|(_, s)| *s as u128).sum();
+                let mut pick = (u64::from_le_bytes(t.0[..8].try_into().expect("8 bytes")) as u128 * total) >> 64;
+                let mut chosen = drawable[drawable.len() - 1].0;
+                for (a, s) in &drawable {
+                    if pick < *s as u128 {
+                        chosen = *a;
+                        break;
+                    }
+                    pick -= *s as u128;
+                }
+                Some(chosen)
             };
             let amount = std::mem::replace(&mut self.prover_pool, Amount::ZERO);
             self.prover_bounties.insert(closed, ProverBounty { amount, start_header: start, end_header: closing_header, opened_ms: now_ms, designated });
@@ -1949,7 +2004,27 @@ impl ChainState {
         }
         // An operator may not leave its own validator under the minimum bond while still bonded:
         // it either keeps the bond or unstakes all of it.
-        self.check_self_bond(sender, validator, amount)
+        self.check_self_bond(sender, validator, amount)?;
+        // Nor may the last eligible validator unstake itself out of eligibility: the next epoch
+        // would have no committee and every later block would be refused, halting the chain for
+        // good with no recovery transaction (WOK-14). This mirrors the slashing guard.
+        if self.unstake_leaves_no_eligible_validator(sender, validator, amount) {
+            return Err(Error::Invalid("the last eligible validator cannot unstake its bond: no validator would be left for the next epoch".into()));
+        }
+        Ok(())
+    }
+
+    /// Would taking `amount` out of `sender`'s delegation to `validator` leave the chain with no
+    /// eligible validator at all?
+    fn unstake_leaves_no_eligible_validator(&self, sender: &Address, validator: &[u8; 32], amount: Amount) -> bool {
+        let eligible = self.eligible();
+        if eligible.len() != 1 || eligible[0].id != *validator {
+            return false;
+        }
+        let v = eligible[0];
+        let new_stake = v.stake.0.saturating_sub(amount.0);
+        let new_self = if v.operator == *sender { v.self_bond.0.saturating_sub(amount.0) } else { v.self_bond.0 };
+        !(new_self >= MIN_VALIDATOR_BOND.0 && new_stake > 0)
     }
 
     /// May `sender` move `amount` of its participation stake into a delegation to `validator`?
@@ -2019,7 +2094,8 @@ impl ChainState {
             return Err(Error::Invalid(format!("this action carries counter {nonce}, the address is at {}", rec.nonce)));
         }
         Self::check_spend(bundle, msg, &tx.spend_sig)?;
-        let policy = self.policy(address);
+        let mut policy = self.policy(address);
+        policy.roll(now_ms);
         let policy_recent = policy.policy_change_ms != 0
             && now_ms.saturating_sub(policy.policy_change_ms) < COOLOFF_SECS * 1_000;
         match &tx.recovery_sig {
@@ -2031,16 +2107,25 @@ impl ChainState {
         if tx.fee < min_fee {
             return Err(Error::FeeTooLow);
         }
+        // A stake-paid fee is capped like every other fee (WOK-06).
+        if tx.fee > consensus::max_fee(min_fee) {
+            return Err(Error::FeeTooHigh);
+        }
         let held = rec.delegations.get(fee_from).copied().unwrap_or(Amount::ZERO);
         if held <= tx.fee {
             return Err(Error::Invalid("the delegation cannot cover the fee".into()));
+        }
+        // A fee paid from stake may not eat into a vesting lock (WOK-05): a locked delegation can
+        // only shrink by its released, unstakable part.
+        if held.0.saturating_sub(tx.fee.0) < rec.locked(fee_from, now_ms).0 {
+            return Err(Error::Invalid("this stake is vesting: the fee cannot come out of locked stake".into()));
         }
         let from_reserve = tx.fee_source == FeeSource::Reserve;
         if from_reserve {
             // An operator bonded at the minimum has nothing to pay a fee with: taking it from the
             // bond would end the validator. Turning restaking off is what gives it liquid coins,
             // so that one step is on the reserve, at the minimum fee.
-            if !matches!(action.as_ref(), Action::SetCompound { on: false }) {
+            if !matches!(action, StakeAction::SetCompound { on: false }) {
                 return Err(Error::ReserveRefused("the reserve pays only to turn restaking off".into()));
             }
             if rec.delegations.keys().any(|v| self.stake_can_pay(address, v, tx.fee)) {
@@ -2056,26 +2141,34 @@ impl ChainState {
             }
             self.check_reserve(tx.fee, height, now_ms)?;
         }
-        let stake_op = match action.as_ref() {
-            Action::Unstake { validator } if validator == fee_from => {
+        if !from_reserve {
+            // The part of the fee above the minimum counts against the rolling global cap, like
+            // for any payment; an honest stake-paid fee is the minimum and adds nothing (WOK-06).
+            policy.spent.add_global(now_ms, Amount(tx.fee.0 - min_fee.0));
+            if policy.spent_global(now_ms) > policy.global_cap.0 {
+                return Err(Error::GlobalCap);
+            }
+        }
+        let stake_op = match action {
+            StakeAction::Unstake { validator } if validator == fee_from => {
                 self.check_unstake(address, rec, validator, held, now_ms)?;
                 StakeOp::Unstake { validator: *validator, amount: Amount(held.0 - tx.fee.0) }
             }
-            Action::UnstakePart { validator, amount } if validator == fee_from => {
+            StakeAction::UnstakePart { validator, amount } if validator == fee_from => {
                 if *amount <= tx.fee {
                     return Err(Error::Invalid("unstake amount out of range".into()));
                 }
                 self.check_unstake(address, rec, validator, *amount, now_ms)?;
                 StakeOp::Unstake { validator: *validator, amount: Amount(amount.0 - tx.fee.0) }
             }
-            Action::Activate { validator, amount } if *fee_from == PARTICIPATION => {
+            StakeAction::Activate { validator, amount } if *fee_from == PARTICIPATION => {
                 if *amount <= tx.fee {
                     return Err(Error::Invalid("the amount does not cover the fee".into()));
                 }
                 self.check_activate(address, validator, *amount)?;
                 StakeOp::Activate { validator: *validator, amount: Amount(amount.0 - tx.fee.0) }
             }
-            Action::SetCompound { on } => {
+            StakeAction::SetCompound { on } => {
                 if rec.compound() == *on {
                     return Err(Error::Invalid("restaking is already set this way".into()));
                 }
@@ -2084,7 +2177,7 @@ impl ChainState {
                 }
                 StakeOp::SetCompound(*on)
             }
-            Action::ProverOptIn { on } => {
+            StakeAction::ProverOptIn { on } => {
                 self.check_prover_opt_in(address, *on)?;
                 self.check_self_bond(address, fee_from, tx.fee)?;
                 StakeOp::ProverOptIn(*on)
@@ -2096,7 +2189,7 @@ impl ChainState {
             spends: Vec::new(),
             created: Vec::new(),
             freeze: Vec::new(),
-            policy_updates: Vec::new(),
+            policy_updates: vec![(*address, policy)],
             stake_op: Some(stake_op),
             fee: tx.fee,
             fee_from_reserve: if from_reserve { tx.fee } else { Amount::ZERO },
@@ -2129,6 +2222,8 @@ impl ChainState {
 
     /// A pre-signed `Freeze` with no inputs, broadcast by a watchtower. Its fee comes from the
     /// reserve; it is refused for an address that is already frozen, so it cannot be replayed.
+    /// The address must hold something worth protecting: freezes of empty, freshly generated
+    /// addresses cost the caller nothing and drained the reserve's block and day allowances (WOK-16).
     fn validate_inputless_freeze(&self, tx: &Tx, height: u64, now_ms: u64, msg: &[u8]) -> Result<SpendPlan> {
         let (address, key_ref, sig) = match (&tx.kind, &tx.action) {
             (TxKind::Policy, Some(Action::Freeze { address, key_ref, sig })) => (*address, *key_ref, sig.clone()),
@@ -2140,6 +2235,14 @@ impl ChainState {
         self.check_action_proof(tx, &address, key_ref, &sig, msg)?;
         if self.policies.get(&address).map(|p| p.frozen).unwrap_or(false) {
             return Err(Error::Invalid("this address is already frozen".into()));
+        }
+        let (liquid, locked) = self.balance_at(&address, now_ms);
+        let holding = liquid.0.saturating_add(locked.0).saturating_add(self.stake_of(&address).0);
+        if holding < consensus::MIN_FREEZE_VALUE.0 {
+            return Err(Error::ReserveRefused(format!(
+                "the reserve does not pay to freeze an address holding less than {}",
+                consensus::MIN_FREEZE_VALUE
+            )));
         }
         if tx.fee_source != FeeSource::Reserve {
             return Err(Error::Invalid("an input-less freeze is paid by the reserve".into()));

@@ -99,6 +99,13 @@ pub fn seal(
     })
 }
 
+/// Re-seal the same vault with a new password: fresh salt and nonce, same phrase, same address
+/// and creation time (WOK-44). The caller writes the returned file atomically.
+pub fn change_password(file: &VaultFile, old_password: &str, new_password: &str) -> Result<VaultFile> {
+    let phrase = open(file, old_password)?;
+    seal(&phrase, new_password, file.network, file.kind, &file.address, file.created_ms)
+}
+
 pub fn open(file: &VaultFile, password: &str) -> Result<SeedPhrase> {
     if file.version != VAULT_VERSION {
         return Err(Error::Vault(format!("vault version {} is not supported", file.version)));

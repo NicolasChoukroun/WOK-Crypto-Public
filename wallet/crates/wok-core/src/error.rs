@@ -49,6 +49,8 @@ pub enum Error {
     Expired,
     #[error("fee below the minimum for this transaction")]
     FeeTooLow,
+    #[error("fee above the most the consensus rules allow for this transaction")]
+    FeeTooHigh,
     #[error("the payee's address already holds the most coins an address may: its owner must merge them before it can be paid")]
     AddressFull,
     #[error("this address holds too many coins: the transaction must merge more of them")]

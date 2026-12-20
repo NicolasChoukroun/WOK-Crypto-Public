@@ -78,7 +78,7 @@ available for the current version.
 
 ## Build from source
 
-You need Rust (stable, 1.87 or later) and Node.js 22.
+You need Rust (stable, 1.89 or later) and Node.js 22.
 
 ```bash
 cd wallet

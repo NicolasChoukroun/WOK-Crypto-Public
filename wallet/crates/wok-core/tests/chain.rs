@@ -113,10 +113,15 @@ impl Chain {
     fn raw(&self, kind: TxKind, outputs: Vec<Output>, action: Option<Action>) -> Tx {
         let u = self.state.utxos.values().find(|u| u.output.address == faucet_addr() && u.output.release == Release::Immediate).unwrap();
         let mut tx = Tx::new(kind, NETWORK_DEV);
+        tx.genesis = self.state.genesis_hash;
         tx.inputs.push(Input::new(u.outpoint.txid, u.outpoint.index));
+        // The fee follows the consensus rule (0.05 % of what leaves the sender, escrow premium,
+        // byte floor): a fee above the consensus maximum is refused (WOK-06).
+        let sent: u64 = outputs.iter().filter(|o| o.address != faucet_addr()).map(|o| o.amount.0).sum();
+        let escrowed = outputs.iter().any(|o| o.release.is_escrowed());
+        tx.fee = wok_core::consensus::fee_for(Amount(sent), 8_000, escrowed);
         tx.outputs = outputs;
         tx.action = action;
-        tx.fee = Amount(5 * UNIT);
         tx.sign_spend(&faucet()).unwrap();
         tx
     }
@@ -416,7 +421,7 @@ fn an_inputless_presigned_freeze_is_paid_by_the_reserve_and_not_replayable() {
     let victim = user(1);
     let victim_addr = addr(&victim, AddressKind::Direct);
     chain.send(&faucet(), victim_addr, Amount::from_wok(10), false).unwrap();
-    let freeze = wallet::build_freeze_presigned(NETWORK_DEV, &victim, &victim_addr).unwrap();
+    let freeze = wallet::build_freeze_presigned(NETWORK_DEV, chain.state.genesis_hash, &victim, &victim_addr).unwrap();
     chain.commit(vec![freeze.clone()]).unwrap();
     assert!(chain.state.policy(&victim_addr).frozen);
     assert!(chain.state.check_mempool(&freeze, chain.now).is_err(), "a second freeze is refused");
@@ -450,8 +455,9 @@ fn one_coin(chain: &mut Chain, n: u8, amount: Amount) -> (WalletKeys, Address, O
     (k, a, op)
 }
 
-fn reserve_tx(op: OutPoint, amount: Amount, keys: &WalletKeys, to: Address, fee: Amount) -> Tx {
+fn reserve_tx(genesis: wok_core::Hash32, op: OutPoint, amount: Amount, keys: &WalletKeys, to: Address, fee: Amount) -> Tx {
     let mut tx = Tx::new(TxKind::Transfer, NETWORK_DEV);
+    tx.genesis = genesis;
     tx.inputs.push(Input::new(op.txid, op.index));
     tx.outputs.push(Output::immediate(to, amount));
     tx.fee = fee;
@@ -472,7 +478,7 @@ fn a_reserve_funded_fee_moves_the_last_coin_and_stays_in_the_supply() {
     let (k, _, op) = one_coin(&mut chain, 11, Amount::from_wok(3));
     let to = addr(&user(12), AddressKind::Direct);
     let before = chain.state.reserve;
-    let tx = reserve_tx(op, Amount::from_wok(3), &k, to, consensus::MIN_FEE);
+    let tx = reserve_tx(chain.state.genesis_hash, op, Amount::from_wok(3), &k, to, consensus::MIN_FEE);
     chain.commit(vec![tx]).unwrap();
     assert_eq!(chain.state.balance(&to).0, Amount::from_wok(3));
     assert!(chain.state.reserve < before + Amount(1_000_000_000));
@@ -485,7 +491,7 @@ fn the_reserve_is_refused_to_a_sender_with_other_liquid_coins() {
     fund_reserve(&mut chain);
     let (k, a, op) = one_coin(&mut chain, 11, Amount::from_wok(3));
     chain.send(&faucet(), a, Amount::from_wok(1), false).unwrap();
-    let tx = reserve_tx(op, Amount::from_wok(3), &k, addr(&user(12), AddressKind::Direct), consensus::MIN_FEE);
+    let tx = reserve_tx(chain.state.genesis_hash, op, Amount::from_wok(3), &k, addr(&user(12), AddressKind::Direct), consensus::MIN_FEE);
     assert!(matches!(chain.state.check_mempool(&tx, chain.now).unwrap_err(), Error::ReserveRefused(_)));
 }
 
@@ -498,11 +504,11 @@ fn the_reserve_daily_cap_is_enforced() {
     let (k3, _, op3) = one_coin(&mut chain, 23, Amount::from_wok(2));
     let to = addr(&user(30), AddressKind::Direct);
     // 1 % of this reserve pays two of these fees, not three.
-    let fee = reserve_tx(op1, Amount::from_wok(2), &k1, to, consensus::MIN_FEE).fee;
+    let fee = reserve_tx(chain.state.genesis_hash, op1, Amount::from_wok(2), &k1, to, consensus::MIN_FEE).fee;
     set_reserve(&mut chain, Amount(fee.0 * 250));
-    chain.commit(vec![reserve_tx(op1, Amount::from_wok(2), &k1, to, fee)]).unwrap();
-    chain.commit(vec![reserve_tx(op2, Amount::from_wok(2), &k2, to, fee)]).unwrap();
-    let third = reserve_tx(op3, Amount::from_wok(2), &k3, to, fee);
+    chain.commit(vec![reserve_tx(chain.state.genesis_hash, op1, Amount::from_wok(2), &k1, to, fee)]).unwrap();
+    chain.commit(vec![reserve_tx(chain.state.genesis_hash, op2, Amount::from_wok(2), &k2, to, fee)]).unwrap();
+    let third = reserve_tx(chain.state.genesis_hash, op3, Amount::from_wok(2), &k3, to, fee);
     assert!(matches!(chain.state.check_mempool(&third, chain.now).unwrap_err(), Error::ReserveRefused(_)));
 }
 
@@ -1496,8 +1502,8 @@ fn the_reserve_pays_the_minimum_fee_only() {
     fund_reserve(&mut chain);
     let (k, _, op) = one_coin(&mut chain, 11, Amount::from_wok(3));
     let to = addr(&user(12), AddressKind::Direct);
-    let exact = reserve_tx(op, Amount::from_wok(3), &k, to, consensus::MIN_FEE);
-    let generous = reserve_tx(op, Amount::from_wok(3), &k, to, Amount(exact.fee.0 + 1));
+    let exact = reserve_tx(chain.state.genesis_hash, op, Amount::from_wok(3), &k, to, consensus::MIN_FEE);
+    let generous = reserve_tx(chain.state.genesis_hash, op, Amount::from_wok(3), &k, to, Amount(exact.fee.0 + 1));
     assert!(matches!(chain.state.check_mempool(&generous, chain.now).unwrap_err(), Error::ReserveRefused(_)));
     chain.state.check_mempool(&exact, chain.now).unwrap();
 }

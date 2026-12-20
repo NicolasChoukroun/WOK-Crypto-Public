@@ -125,7 +125,28 @@ pub fn verify_receipt_with(proof: &EpochProof, image: [u32; 8], allowed: &[[u32;
     if proof.receipt.len() > MAX_RECEIPT_BYTES {
         return Err(ZkError::TooLarge(proof.receipt.len()));
     }
-    let receipt: Receipt = bincode::deserialize(&proof.receipt).map_err(|e| ZkError::Decode(e.to_string()))?;
+    // Look at the receipt kind BEFORE decoding: a composite receipt contains receipts, so decoding
+    // a hostile one recurses without bound and overflows the stack (WOK-01). `Receipt` begins
+    // with `inner: InnerReceipt`, a bincode enum (u32 variant index, little endian) whose order
+    // is Composite = 0, Succinct = 1, Groth16 = 2, Fake = 3. Only a succinct receipt is accepted.
+    if proof.receipt.len() < 4 {
+        return Err(ZkError::Decode("receipt is too short".into()));
+    }
+    let variant = u32::from_le_bytes([proof.receipt[0], proof.receipt[1], proof.receipt[2], proof.receipt[3]]);
+    match variant {
+        1 => {}
+        0 => return Err(ZkError::WrongKind("a composite receipt")),
+        2 => return Err(ZkError::WrongKind("a Groth16 SNARK")),
+        3 => return Err(ZkError::WrongKind("a fake development receipt")),
+        _ => return Err(ZkError::WrongKind("an unknown receipt kind")),
+    }
+    use bincode::Options;
+    let receipt: Receipt = bincode::DefaultOptions::new()
+        .with_fixint_encoding()
+        .allow_trailing_bytes()
+        .with_limit(MAX_RECEIPT_BYTES as u64)
+        .deserialize(&proof.receipt)
+        .map_err(|e| ZkError::Decode(e.to_string()))?;
     match &receipt.inner {
         InnerReceipt::Succinct(_) => {}
         InnerReceipt::Composite(_) => return Err(ZkError::WrongKind("a composite receipt")),
@@ -174,8 +195,9 @@ pub fn install() {
 impl EpochProof {
     /// The transaction that claims this proof's bounty. Anyone may broadcast it: the reward
     /// address is inside the proof.
-    pub fn claim_tx(&self, network: u8) -> wok_core::Tx {
+    pub fn claim_tx(&self, network: u8, genesis: Hash32) -> wok_core::Tx {
         let mut tx = wok_core::Tx::new(wok_core::TxKind::Prove, network);
+        tx.genesis = genesis;
         tx.action = Some(wok_core::Action::EpochProof { claim: self.claim.clone(), receipt: self.receipt.clone() });
         tx
     }

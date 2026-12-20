@@ -16,6 +16,8 @@
 
 use std::collections::BTreeMap;
 
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
 use crate::hash::Hash32;
 use crate::state_hash::leaf;
 
@@ -32,7 +34,7 @@ pub fn branch_hash(depth: u16, left: &Hash32, right: &Hash32) -> Hash32 {
     )
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone)]
 enum Node {
     Empty,
     Leaf { key: [u8; 32], value: Hash32, hash: Hash32 },
@@ -94,12 +96,49 @@ fn first_diff(a: &[u8; 32], b: &[u8; 32], from: u16) -> u16 {
 
 /// One subtree, keyed by 256-bit key hashes.
 ///
-/// Serialised with the state: a node that reloads a chain file, and the epoch prover's guest,
-/// both need the trees to keep the roots incremental rather than recomputing them from every leaf.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+/// Serialised with the state as its flat list of leaves, and rebuilt into the canonical tree on
+/// read. The shape is therefore always the one this module builds: it is a function of the leaves,
+/// so nobody can hand a node a tree with a different internal structure (an honest root hash over
+/// hollow branches, WOK-07) or a deeply nested chain of branches that overflows the decoder's
+/// stack (WOK-01).
+#[derive(Debug, Clone)]
 pub struct SparseTree {
     root: Node,
     len: usize,
+}
+
+impl Serialize for SparseTree {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        fn collect(node: &Node, out: &mut Vec<([u8; 32], Hash32)>) {
+            match node {
+                Node::Empty => {}
+                Node::Leaf { key, value, .. } => out.push((*key, *value)),
+                // A canonical tree is at most 256 branches deep (one bit of the key per branch),
+                // so this recursion has a fixed, small bound.
+                Node::Branch { left, right, .. } => {
+                    collect(left, out);
+                    collect(right, out);
+                }
+            }
+        }
+        let mut leaves = Vec::with_capacity(self.len);
+        collect(&self.root, &mut leaves);
+        leaves.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for SparseTree {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let leaves = Vec::<([u8; 32], Hash32)>::deserialize(deserializer)?;
+        // Every leaf is stored twice in the input list's worst case, so bound the work by what a
+        // real state could hold: at most one leaf per key, and the list itself is already bounded
+        // by the frame/state size limit the caller enforces.
+        let mut pairs = BTreeMap::new();
+        for (k, v) in leaves {
+            pairs.insert(k, v);
+        }
+        Ok(SparseTree::from_pairs(pairs))
+    }
 }
 
 impl Default for SparseTree {
@@ -585,6 +624,28 @@ mod tests {
             branch_hash(4, &leaf_hash(&a, &value(1)), &leaf_hash(&b, &value(2))),
             "the split depth is in the branch"
         );
+    }
+
+    /// The wire form is the flat list of leaves: decoding rebuilds the canonical tree, so a peer
+    /// cannot dictate the internal shape (WOK-07) or nest branches without bound (WOK-01).
+    #[test]
+    fn serialisation_carries_only_leaves_and_rebuilds_the_same_tree() {
+        let mut t = SparseTree::from_pairs((0..64u64).map(|i| (key(i), value(i))));
+        let bytes = bincode::serialize(&t).unwrap();
+        assert_eq!(bytes.len(), 8 + 64 * 64, "a length prefix and one (key, value) pair per leaf");
+        let mut back: SparseTree = bincode::deserialize(&bytes).unwrap();
+        assert_eq!((back.root(), back.len()), (t.root(), t.len()));
+        // The rebuilt tree is fully functional: it updates exactly like the original.
+        assert!(t.insert(key(999), value(999)));
+        assert!(back.insert(key(999), value(999)));
+        assert_eq!(back.root(), t.root());
+        assert!(back.remove(&key(999)));
+        assert_eq!(back.root(), SparseTree::from_pairs((0..64u64).map(|i| (key(i), value(i)))).root());
+        // A list that names the same key twice is still one leaf: the tree is a set.
+        let dup = vec![(key(1), value(1)), (key(1), value(2))];
+        let built: SparseTree = bincode::deserialize(&bincode::serialize(&dup).unwrap()).unwrap();
+        assert_eq!(built.len(), 1);
+        assert_eq!(built.root(), SparseTree::from_pairs([(key(1), value(2))]).root());
     }
 
     /// `cargo test --release -p wok-core sparse::bench -- --ignored --nocapture`

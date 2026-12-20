@@ -28,7 +28,9 @@ impl Hash32 {
 
     pub fn from_hex(s: &str) -> Option<Self> {
         let s = s.trim();
-        if s.len() != 64 {
+        // ASCII only before slicing: cutting a multi-byte character at a fixed byte index panics,
+        // and this function is reachable from unauthenticated web requests (the Inspector API).
+        if s.len() != 64 || !s.is_ascii() || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
             return None;
         }
         let mut out = [0u8; 32];
@@ -94,5 +96,17 @@ mod tests {
     fn tagged_domain_separation() {
         assert_ne!(Hash32::tagged(b"x", &[b"1"]), Hash32::tagged(b"y", &[b"1"]));
         assert_ne!(Hash32::tagged(b"x", &[b"1", b"2"]), Hash32::tagged(b"x", &[b"12"]));
+    }
+
+    /// Non-ASCII input of 64 bytes used to panic while slicing a character in half (WOK-11).
+    #[test]
+    fn from_hex_refuses_non_ascii_without_panicking() {
+        let sixty_four_bytes = format!("a{}", "€".repeat(21));
+        assert_eq!(sixty_four_bytes.len(), 64);
+        assert!(Hash32::from_hex(&sixty_four_bytes).is_none());
+        assert!(Hash32::from_hex(&"é".repeat(32)).is_none());
+        assert!(Hash32::from_hex(&"z".repeat(64)).is_none());
+        assert!(Hash32::from_hex(&"0".repeat(63)).is_none());
+        assert_eq!(Hash32::from_hex(&"ab".repeat(32)), Some(Hash32([0xab; 32])));
     }
 }

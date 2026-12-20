@@ -333,7 +333,8 @@ pub fn fee_split(state: &ChainState, total: u64) -> FeeSplit {
     let reserve = ((total as u128 * state.fee_reserve_bps as u128) / 10_000) as u64;
     let prover = ((total as u128 * consensus::PROVER_SHARE_BPS as u128) / 10_000) as u64;
     let base = ((total as u128 * consensus::BASIC_SHARE_BPS as u128) / 10_000) as u64;
-    let to_validators = total - reserve - prover - base;
+    // Checked: a genesis whose shares add up to more than the fees must never wrap here (WOK-32).
+    let to_validators = total.checked_sub(reserve).and_then(|x| x.checked_sub(prover)).and_then(|x| x.checked_sub(base)).unwrap_or(0);
     let mut out = Vec::with_capacity(paid.len());
     let mut given = 0u64;
     for (i, m) in paid.iter().enumerate() {

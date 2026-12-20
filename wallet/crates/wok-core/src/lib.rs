@@ -41,7 +41,7 @@ pub use keys::{PublicKeyBundle, SignatureBytes, WalletKeys};
 pub use mnemonic::SeedPhrase;
 pub use nft::{Listing, MintRequest, Nft, NftCollection};
 pub use state::{ChainState, CommitteeMember, KeyPolicy, OutPoint, TxRecord, Utxo};
-pub use tx::{Action, FeeSource, Input, Output, Release, Tx, TxKind};
+pub use tx::{Action, FeeSource, Input, Output, Release, StakeAction, Tx, TxKind};
 
 /// The consensus protocol this release runs. Protocol 4 adds native NFTs (`crate::nft`).
 /// A chain born on protocol 3 (1 and 2 ran only on test networks, before one proof covered the

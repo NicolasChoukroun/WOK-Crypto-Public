@@ -120,6 +120,16 @@ pub fn record_with(ids: Vec<IdentityKey>, epochs: usize, blocks_per_epoch: usize
 
 /// Produce, certify and apply one block.
 pub fn commit(st: &mut ChainState, ids: &[IdentityKey], txs: Vec<Tx>, now: u64) -> wok_core::Result<Block> {
+    // Unsigned test transactions (a proof claim) carry no chain identity yet: bind them here.
+    let txs: Vec<Tx> = txs
+        .into_iter()
+        .map(|mut t| {
+            if t.genesis == wok_core::Hash32::ZERO && t.spend_sig.is_empty() && t.recovery_sig.is_none() {
+                t.genesis = st.genesis_hash;
+            }
+            t
+        })
+        .collect();
     let l = leader(st.epoch_seed, st.height + 1, 0, &st.committee).unwrap().id;
     let header = header_for(st, &txs, &[], l, 0, now)?;
     let mut block = Block { header, txs, evidence: vec![], qc: None };

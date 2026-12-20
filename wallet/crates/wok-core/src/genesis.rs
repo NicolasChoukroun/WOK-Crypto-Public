@@ -168,6 +168,14 @@ impl GenesisSpec {
         if self.protocol < FIRST_PROTOCOL || self.protocol > crate::PROTOCOL {
             return Err(Error::Genesis(format!("genesis protocol {} is not supported by this release", self.protocol)));
         }
+        // The epoch-proof program is chain state, fixed at genesis: the main network must name
+        // the id it accepts, so no node falls back to the id compiled into its own binary (WOK-10).
+        if self.network == NETWORK_MAIN && self.proof_images.is_empty() {
+            return Err(Error::Genesis("the main network's genesis must list the epoch-proof program id in proof_images".into()));
+        }
+        if self.proof_images.iter().any(|i| *i == [0u32; 8]) {
+            return Err(Error::Genesis("proof_images contains an empty image id".into()));
+        }
         if self.registrar.map(|r| r.network != self.network).unwrap_or(false) {
             return Err(Error::Genesis("the registrar address belongs to another network".into()));
         }
@@ -306,12 +314,17 @@ pub fn build(spec: &GenesisSpec) -> Result<(Block, ChainState)> {
                 }
                 let each = allocation.amount.0 / v.tranches as u64;
                 (0..v.tranches)
-                    .map(|k| {
+                    .map(|k| -> Result<(Amount, Release)> {
                         let amount = if k + 1 == v.tranches { allocation.amount.0 - each * (v.tranches as u64 - 1) } else { each };
-                        let at = spec.timestamp_ms + v.cliff_ms + k as u64 * v.interval_ms;
-                        (Amount(amount), Release::Locked { unlock_time_ms: at })
+                        // Checked: a genesis date near the u64 limit must be refused, not wrapped.
+                        let at = spec
+                            .timestamp_ms
+                            .checked_add(v.cliff_ms)
+                            .and_then(|t| (k as u64).checked_mul(v.interval_ms).and_then(|d| t.checked_add(d)))
+                            .ok_or_else(|| Error::Genesis("a vesting date overflows the clock".into()))?;
+                        Ok((Amount(amount), Release::Locked { unlock_time_ms: at }))
                     })
-                    .collect()
+                    .collect::<Result<Vec<_>>>()?
             }
         };
         for (amount, release) in pieces {
@@ -391,7 +404,10 @@ pub fn build(spec: &GenesisSpec) -> Result<(Block, ChainState)> {
             let d = rec.delegations.entry(id).or_insert(Amount::ZERO);
             *d = d.checked_add(amount)?;
             if let Some(vest) = &allocation.vesting {
-                let first_unlock_ms = spec.timestamp_ms + vest.cliff_ms;
+                let first_unlock_ms = spec
+                    .timestamp_ms
+                    .checked_add(vest.cliff_ms)
+                    .ok_or_else(|| Error::Genesis("a vesting date overflows the clock".into()))?;
                 let entry = rec.vesting.entry(id).or_insert(crate::state::StakeVesting {
                     amount: Amount::ZERO,
                     first_unlock_ms,

@@ -11,6 +11,22 @@ pub const SPEND_THRESHOLD: Amount = Amount(5_000 * UNIT);
 /// Floor for any transaction fee.
 pub const MIN_FEE: Amount = Amount(100_000); // 0.001 WOK
 
+/// The most a transaction may pay in fees, as a multiple of its minimum fee (`fee_for`). Without
+/// an upper bound a stolen spend key could turn a whole balance into fees in one transaction, and
+/// the daily caps, which only count outputs, would not see it (WOK-06). Honest wallets pay the
+/// minimum; a fee bump ("speed up") stays far below this bound.
+pub const FEE_MAX_MULTIPLE: u64 = 100;
+
+/// Upper bound on the fee of a transaction whose minimum fee is `min_fee`.
+pub fn max_fee(min_fee: Amount) -> Amount {
+    Amount(min_fee.0.saturating_mul(FEE_MAX_MULTIPLE))
+}
+
+/// Smallest balance or stake an address must hold for the reserve to pay for its pre-signed
+/// emergency freeze (WOK-16): an address that holds nothing has nothing to freeze, and accepting
+/// such freezes from freshly made keys let anyone use up the reserve's block and day allowances.
+pub const MIN_FREEZE_VALUE: Amount = Amount(1 * UNIT);
+
 /// Per-byte floor. ML-DSA signatures make a transfer ~4.6 kB, so this is what keeps a flood of
 /// tiny transactions from being free.
 pub const MIN_FEE_PER_BYTE: Amount = Amount(4); // 0.00000004 WOK / byte

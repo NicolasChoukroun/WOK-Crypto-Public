@@ -3,7 +3,7 @@ members = ["crates/wok-core", "crates/wok-zk"]
 resolver = "2"
 
 [workspace.package]
-version = "1.6.1"
+version = "1.6.3"
 edition = "2021"
 rust-version = "1.87"
 authors = ["Nicolas Choukroun", "Nikkoid LLC"]
@@ -30,6 +30,10 @@ lto = "thin"
 codegen-units = 1
 panic = "abort"
 strip = true
+# WOK-35: a release node must never wrap silently where a development node would panic; the
+# consensus amount arithmetic is checked, and this turns any leftover overflow into the same
+# failure on every build. The cost is negligible.
+overflow-checks = true
 
 [profile.dev]
 opt-level = 1
