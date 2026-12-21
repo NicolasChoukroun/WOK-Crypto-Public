@@ -122,6 +122,9 @@ impl SpendWindow {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeyPolicy {
     pub frozen: bool,
+    /// Fully paid NFT royalties awaiting a free output slot. Committed by the policy leaf.
+    #[serde(default)]
+    pub pending_royalties: Amount,
     pub policy_change_ms: u64,
     pub trusted: BTreeMap<Address, TrustEntry>,
     pub global_cap: Amount,
@@ -139,6 +142,7 @@ impl KeyPolicy {
     pub fn fresh_for(threshold: Amount) -> Self {
         KeyPolicy {
             frozen: false,
+            pending_royalties: Amount::ZERO,
             policy_change_ms: 0,
             trusted: BTreeMap::new(),
             global_cap: Amount(threshold.0.saturating_mul(GLOBAL_CAP_MULT)),
@@ -612,8 +616,7 @@ pub struct ChainState {
     /// Operator commission on a committee seat's share (`GenesisSpec::commission_bps`).
     #[serde(default = "default_commission")]
     pub commission_bps: u64,
-    /// The protocol fee reserve. Funded only from fees and slashing, paid out only to cover a fee,
-    /// part of the supply audit.
+    /// The fee reserve starts with the genesis allocation and receives fees and slashing.
     pub reserve: Amount,
     pub reserve_day: u64,
     /// Reserve balance at the first draw of the day: the 1 %/day cap is taken against it.
@@ -723,6 +726,9 @@ pub struct ChainState {
     /// serialised or committed. Without it the lookups below scan every output.
     #[serde(skip)]
     by_address: Option<BTreeMap<Address, BTreeSet<OutPoint>>>,
+    /// Derived only from live NFT listings. An address freeze revokes them together.
+    #[serde(skip)]
+    listings_by_owner: Option<BTreeMap<Address, BTreeSet<Hash32>>>,
     /// Set only by the epoch prover (`defer_trees`): what changed since the trees were last right.
     /// `None` on a node, whose trees follow every change.
     #[serde(skip)]
@@ -830,6 +836,7 @@ impl ChainState {
             payees: None,
             watched: None,
             by_address: None,
+            listings_by_owner: None,
             touched: None,
         }
     }
@@ -838,6 +845,11 @@ impl ChainState {
     /// put and drop helpers keep them in step afterwards.
     pub fn build_index(&mut self) {
         self.index_payees();
+        let mut listings = BTreeMap::<Address, BTreeSet<Hash32>>::new();
+        for n in self.nfts.values().filter(|n| n.listing.is_some()) {
+            listings.entry(n.owner).or_default().insert(n.id);
+        }
+        self.listings_by_owner = Some(listings);
         let mut index: BTreeMap<Address, BTreeSet<OutPoint>> = BTreeMap::new();
         for u in self.utxos.values() {
             index.entry(u.output.address).or_default().insert(u.outpoint);
@@ -897,7 +909,7 @@ impl ChainState {
 
     pub fn balance_at(&self, address: &Address, at: u64) -> (Amount, Amount) {
         let mut spendable = 0u64;
-        let mut locked = 0u64;
+        let mut locked = self.policies.get(address).map_or(0, |p| p.pending_royalties.0);
         for u in self.utxos_of(address) {
             if u.output.release.spendable_at(at) {
                 spendable += u.output.amount.0;
@@ -951,6 +963,7 @@ impl ChainState {
     /// block that changes this number is invalid; genesis is the only source and there is no mint.
     pub fn supply_now(&self) -> Amount {
         let liquid: u128 = self.utxos.values().map(|u| u.output.amount.0 as u128).sum();
+        let royalties: u128 = self.policies.values().map(|p| p.pending_royalties.0 as u128).sum();
         let bonded: u128 = self.validators.values().map(|v| v.stake.0 as u128).sum();
         let unbonding: u128 = self
             .stakes
@@ -961,6 +974,7 @@ impl ChainState {
         let bounties: u128 = self.prover_bounties.values().map(|b| b.amount.0 as u128).sum();
         let delegator_pools: u128 = self.validators.values().map(|v| v.delegator_pool.0 as u128).sum();
         let total = liquid
+            + royalties
             + delegator_pools
             + bonded
             + unbonding
@@ -1275,6 +1289,7 @@ impl ChainState {
         let mut stake_op = None;
         let mut staked = 0u64;
         let mut nft_ops: Vec<NftOp> = Vec::new();
+        let mut royalty_recipient = None;
         let mut state_fee: u64 = 0;
         let fee_base: u64;
 
@@ -1560,6 +1575,7 @@ impl ChainState {
                 }
                 let action = tx.action.as_ref().ok_or(Error::Invalid("an NFT transaction needs an action".into()))?;
                 let checked = self.validate_nft(tx, &sender, action, &mut policy, height, now_ms)?;
+                royalty_recipient = checked.royalty_recipient;
                 nft_ops = checked.ops;
                 fee_base = checked.fee_base.0;
                 state_fee = checked.state_fee.0;
@@ -1639,7 +1655,16 @@ impl ChainState {
                 created_ms: now_ms,
             });
         }
+        let mut policy_updates = Vec::new();
         for (i, out) in tx.outputs.iter().enumerate() {
+            // The buyer still signs and pays the exact royalty. Only its settlement is
+            // deferred when the third party cannot receive another ordinary output.
+            if royalty_recipient == Some(out.address) && !self.can_receive(&out.address, 1, false, now_ms) {
+                let mut payee = self.policy(&out.address);
+                payee.pending_royalties = payee.pending_royalties.checked_add(out.amount)?;
+                policy_updates.push((out.address, payee));
+                continue;
+            }
             let mut out = out.clone();
             // The signed body and expiring local record carry notes. They have no
             // spending semantics and must never enter live state or snapshots.
@@ -1657,14 +1682,29 @@ impl ChainState {
             });
         }
 
+        // A consolidation or other spend that frees a slot releases the whole credit once.
+        // Reclaims spend somebody else's outputs. Keep the synthetic index distinct from
+        // both signed outputs and implicit change at tx.outputs.len().
+        if policy.pending_royalties != Amount::ZERO && tx.kind != TxKind::Reclaim {
+            let returned = created.iter().filter(|u| u.output.address == sender).count();
+            if self.outputs_held(&sender, now_ms).saturating_sub(spends.len()) + returned < consensus::MAX_UTXOS_PER_ADDRESS {
+                created.push(Utxo {
+                    outpoint: OutPoint { txid, index: tx.outputs.len() as u32 + 1 },
+                    output: Output::immediate(sender, std::mem::take(&mut policy.pending_royalties)),
+                    created_height: height,
+                    created_ms: now_ms,
+                });
+            }
+        }
         self.check_output_count(tx.kind, &sender, &spends, &created, now_ms)?;
+        policy_updates.push((sender, policy));
 
         Ok(SpendPlan {
             sender,
             spends,
             created,
             freeze,
-            policy_updates: vec![(sender, policy)],
+            policy_updates,
             stake_op,
             fee: tx.fee,
             fee_from_reserve: Amount(from_reserve),
@@ -2010,6 +2050,40 @@ impl ChainState {
         // good with no recovery transaction (WOK-14). This mirrors the slashing guard.
         if self.unstake_leaves_no_eligible_validator(sender, validator, amount) {
             return Err(Error::Invalid("the last eligible validator cannot unstake its bond: no validator would be left for the next epoch".into()));
+        }
+        if self.network == crate::NETWORK_MAIN && self.validators.get(validator).is_some_and(|v| {
+            v.operator == *sender && !v.jailed && v.self_bond >= MIN_VALIDATOR_BOND && amount >= v.self_bond
+        }) {
+            self.check_exit_power(validator)?;
+        }
+        Ok(())
+    }
+
+    /// Project the actual voting committee after an operator withdraws. Another
+    /// key of the same operator cannot count as independent replacement power.
+    /// Forced expulsion is handled separately and is never vetoed by this rule.
+    fn check_exit_power(&self, leaving: &[u8; 32]) -> Result<()> {
+        #[derive(PartialEq, Eq, PartialOrd, Ord)]
+        enum Operator<'a> {
+            Declared(&'a str),
+            Account(Address),
+        }
+        let declared: BTreeMap<_, _> = self.validators.values().filter_map(|v| {
+            let name = crate::genesis::launch::operator_name(v.entity.as_ref()?);
+            Some((v.operator, name))
+        }).collect();
+        let mut groups = BTreeMap::<_, u128>::new();
+        let mut total = 0u128;
+        for (v, _) in self.ranked_committee(Some(leaving)) {
+            let operator = match declared.get(&v.operator) {
+                Some(name) => Operator::Declared(name),
+                None => Operator::Account(v.operator),
+            };
+            total += v.stake.0 as u128;
+            *groups.entry(operator).or_default() += v.stake.0 as u128;
+        }
+        if total == 0 || groups.values().any(|power| !consensus::has_quorum(total - power, total)) {
+            return Err(Error::Invalid("insufficient replacement voting power: one operator offline would stop finality".into()));
         }
         Ok(())
     }
@@ -2365,6 +2439,7 @@ impl ChainState {
             self.put_policy(*addr, p.clone());
         }
         for addr in &plan.freeze {
+            self.revoke_listings(*addr);
             let threshold = self.escrow_threshold;
             let mut entry = self.policies.get(addr).cloned().unwrap_or_else(|| KeyPolicy::fresh_for(threshold));
             entry.frozen = true;
@@ -2819,7 +2894,10 @@ impl ChainState {
     ) -> Result<()> {
         let compound = self.stakes.get(&to).map(|s| s.compound()).unwrap_or(true);
         let free = validator == PARTICIPATION;
-        let restake = compound && (free || self.validators.get(&validator).map(|v| !v.jailed).unwrap_or(false));
+        // A fee in the exit block must not recreate a withdrawn self-bond.
+        let restake = compound && (free || self.validators.get(&validator).is_some_and(|v| {
+            !v.jailed && (v.operator != to || v.self_bond != Amount::ZERO)
+        }));
         if !free {
             let mut rec = self.stakes.get(&to).cloned().unwrap_or_default();
             let total = rec.owed.checked_add(amount)?;
@@ -3074,6 +3152,11 @@ impl ChainState {
             if let Some(d) = rec.delegations.get_mut(validator) {
                 let c = cut(*d);
                 *d = Amount(d.0 - c.0);
+                // Scale the schedule by the same fraction as the principal. Its
+                // cliff and final date stay fixed, and rewards remain unlocked.
+                if let Some(schedule) = rec.vesting.get_mut(validator) {
+                    schedule.amount.0 -= cut(schedule.amount).0;
+                }
                 rec.amount = Amount(rec.amount.0.saturating_sub(c.0));
                 total += c.0;
                 if Some(*address) == operator {
@@ -3124,14 +3207,21 @@ impl ChainState {
         eligible.into_iter().map(|v| (v, consensus::reward_weight(v.stake.0, cap))).collect()
     }
 
+    // Exclusion is only for projecting voting power. The returned fee weights
+    // are used only for the actual committee, with no exclusion.
+    fn ranked_committee(&self, excluding: Option<&[u8; 32]>) -> Vec<(&Validator, u64)> {
+        let mut ranked = self.capped_weights();
+        ranked.retain(|(v, _)| Some(&v.id) != excluding);
+        ranked.sort_by(|(a, _), (b, _)| b.stake.cmp(&a.stake).then(a.id.cmp(&b.id)));
+        ranked.truncate(COMMITTEE_MAX);
+        ranked
+    }
+
     /// The committee for the next epoch: every eligible validator, or the `COMMITTEE_MAX` with the
     /// most stake when there are more. Nothing here is drawn, so no block producer can influence
     /// who sits, and a vote is worth the stake behind it (`CommitteeMember::power`).
     pub fn next_committee(&self) -> Vec<CommitteeMember> {
-        let mut ranked = self.capped_weights();
-        ranked.sort_by(|(a, _), (b, _)| b.stake.cmp(&a.stake).then(a.id.cmp(&b.id)));
-        ranked.truncate(COMMITTEE_MAX);
-        let mut out: Vec<CommitteeMember> = ranked
+        let mut out: Vec<CommitteeMember> = self.ranked_committee(None)
             .into_iter()
             .map(|(v, w)| CommitteeMember { id: v.id, pubkey: v.pubkey.clone(), weight: w, power: v.stake.0 })
             .collect();
@@ -3278,7 +3368,38 @@ impl ChainState {
         }
     }
 
+    /// Freeze, rotation and escrow recovery revoke prior approvals. A new listing
+    /// from a frozen address requires the usual recovery co-signature.
+    fn revoke_listings(&mut self, owner: Address) {
+        let ids = match &mut self.listings_by_owner {
+            Some(index) => index.remove(&owner).unwrap_or_default(),
+            None => self.nfts.values().filter(|n| n.owner == owner && n.listing.is_some()).map(|n| n.id).collect(),
+        };
+        for id in ids {
+            let mut n = self.nfts[&id].clone();
+            n.listing = None;
+            self.put_nft(n);
+        }
+    }
+
+    fn unindex_listing(&mut self, id: &Hash32) {
+        if let (Some(index), Some(old)) = (&mut self.listings_by_owner, self.nfts.get(id)) {
+            if let Some(listed) = index.get_mut(&old.owner) {
+                listed.remove(id);
+                if listed.is_empty() {
+                    index.remove(&old.owner);
+                }
+            }
+        }
+    }
+
     pub(crate) fn put_nft(&mut self, n: Nft) {
+        self.unindex_listing(&n.id);
+        if let Some(index) = &mut self.listings_by_owner {
+            if n.listing.is_some() {
+                index.entry(n.owner).or_default().insert(n.id);
+            }
+        }
         match &mut self.touched {
             Some(t) => drop(t.nfts.insert(n.id)),
             None => drop(self.trees.nft.insert(nft::nft_key(&n.id.0), nft::nft_leaf(&n))),
@@ -3287,6 +3408,7 @@ impl ChainState {
     }
 
     pub(crate) fn drop_nft(&mut self, id: &Hash32) -> Option<Nft> {
+        self.unindex_listing(id);
         match &mut self.touched {
             Some(t) => drop(t.nfts.insert(*id)),
             None => drop(self.trees.nft.remove(&nft::nft_key(&id.0))),

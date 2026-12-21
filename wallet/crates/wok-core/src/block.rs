@@ -607,6 +607,10 @@ pub fn check_proposal_owned(state: ChainState, block: &Block, now_ms: u64, check
 
 fn check_header_against(state: &ChainState, block: &Block, now_ms: u64) -> Result<()> {
     let h = &block.header;
+    // Future timestamp tolerance must never open the chain before genesis.
+    if state.height == 0 && now_ms < state.head_time_ms {
+        return Err(Error::Timestamp);
+    }
     // Not older than the chain (after a fork the old form is refused), not newer than this
     // release (it could not run those rules: it is outdated).
     if h.version < state.protocol || h.version > PROTOCOL {

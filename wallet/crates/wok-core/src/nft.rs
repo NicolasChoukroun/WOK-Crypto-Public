@@ -113,6 +113,8 @@ pub enum NftOp {
 /// Result of validating the action of a `TxKind::Nft` transaction.
 #[derive(Debug, Clone)]
 pub(crate) struct NftCheck {
+    /// Separate, exactly validated sale royalty. Never the seller's proceeds or buyer's change.
+    pub royalty_recipient: Option<Address>,
     /// What leaves the sender as a payment (a purchase price or an open-mint price): the 0.05 %
     /// rate is charged on it, and it is what the payment-safety rules apply to.
     pub fee_base: Amount,
@@ -455,7 +457,7 @@ impl ChainState {
         let threshold = self.escrow_threshold;
         let txid = tx.txid();
         let change_only = tx.outputs.iter().all(|o| o.address == *sender);
-        let mut check = NftCheck { fee_base: Amount::ZERO, state_fee: Amount::ZERO, ops: Vec::new() };
+        let mut check = NftCheck { royalty_recipient: None, fee_base: Amount::ZERO, state_fee: Amount::ZERO, ops: Vec::new() };
 
         match action {
             Action::CreateCollection { name, description, cover_hash, max_supply, open_mint, mint_price } => {
@@ -710,6 +712,7 @@ impl ChainState {
                 charge_payment(policy, threshold, n.owner, price, seller_gets, now_ms)?;
                 if royalty.0 > 0 && n.royalty_to != *sender {
                     charge_payment(policy, threshold, n.royalty_to, royalty, royalty, now_ms)?;
+                    check.royalty_recipient = Some(n.royalty_to);
                 }
                 check.fee_base = price;
                 let mut n2 = n.clone();

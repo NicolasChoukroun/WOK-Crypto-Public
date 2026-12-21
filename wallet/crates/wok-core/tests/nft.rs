@@ -298,6 +298,76 @@ fn a_token_moves_between_owners_and_a_listing_clears_on_transfer() {
 }
 
 #[test]
+fn freezing_a_seller_revokes_prior_listings_even_after_reload() {
+    let mut net = Net::new(4);
+    let (_, id) = mint_crystalis(&mut net);
+    let (seller, buyer) = (addr(&founder()), addr(&user(2)));
+    net.pay(buyer, 100);
+    let price = Amount::from_wok(25);
+    let list = |net: &Net| wallet::build_nft_list(
+        &net.state, &founder(), &seller, id, price, 0, net.state.height, net.now,
+    ).unwrap();
+    net.commit(vec![list(&net)]).unwrap();
+    let buy = wallet::build_nft_buy(&net.state, &user(2), &buyer, id, seller, price, net.state.height, net.now).unwrap();
+    net.state.check_mempool(&buy, net.now).unwrap();
+    net.state = ChainState::decode(&bincode::serialize(&net.state).unwrap()).unwrap();
+    let freeze = wallet::build_freeze_paid(&net.state, &founder(), &seller, net.state.height, net.now).unwrap();
+    assert!(net.commit(vec![freeze.clone(), buy.clone()]).is_err());
+    net.commit(vec![freeze]).unwrap();
+    assert!(net.state.policy(&seller).frozen);
+    assert!(net.state.nfts[&id].listing.is_none());
+    assert!(net.state.check_mempool(&buy, net.now).is_err());
+    assert!(net.commit(vec![buy]).is_err());
+    assert_eq!(net.state.nfts[&id].owner, seller);
+    // Recovery can still authorize a fresh sale.
+    net.commit(vec![list(&net)]).unwrap();
+    let fresh = wallet::build_nft_buy(&net.state, &user(2), &buyer, id, seller, price, net.state.height, net.now).unwrap();
+    net.commit(vec![fresh]).unwrap();
+    assert_eq!(net.state.nfts[&id].owner, buyer);
+}
+
+#[test]
+fn a_full_royalty_recipient_is_paid_once_without_blocking_a_sale() {
+    let mut net = Net::new(4);
+    let (_, id) = mint_crystalis(&mut net);
+    let (creator, seller, buyer) = (addr(&founder()), addr(&user(1)), addr(&user(2)));
+    net.pay(seller, 50);
+    net.pay(buyer, 2_000);
+    net.pay(addr(&user(3)), 500);
+    let gift = wallet::build_nft_transfer(&net.state, &founder(), &creator, id, &seller, net.state.height, net.now).unwrap();
+    net.commit(vec![gift]).unwrap();
+    let price = Amount::from_wok(1_000);
+    let list = wallet::build_nft_list(&net.state, &user(1), &seller, id, price, 0, net.state.height, net.now).unwrap();
+    net.commit(vec![list]).unwrap();
+    for _ in net.state.outputs_held(&creator, net.now)..consensus::MAX_UTXOS_PER_ADDRESS {
+        let payment = wallet::build_transfer(
+            &net.state, &user(3), &addr(&user(3)), &creator, Amount::from_wok(1), false, None, net.state.height, net.now,
+        ).unwrap();
+        net.commit(vec![payment]).unwrap();
+    }
+    assert!(!net.state.can_receive(&creator, 1, false, net.now));
+    let buy = wallet::build_nft_buy(&net.state, &user(2), &buyer, id, seller, price, net.state.height, net.now).unwrap();
+    let before = |a| net.state.balance(&a).0.0;
+    let (liquid, proceeds, debit) = (before(creator), before(seller), before(buyer));
+    net.state.check_mempool(&buy, net.now).unwrap();
+    net.commit(vec![buy.clone()]).unwrap();
+    assert_eq!(net.state.nfts[&id].owner, buyer);
+    assert_eq!(net.state.balance(&seller).0.0, proceeds + 950 * UNIT);
+    assert_eq!(net.state.balance(&buyer).0.0, debit - price.0 - buy.fee.0);
+    net.state = ChainState::decode(&bincode::serialize(&net.state).unwrap()).unwrap();
+    assert_eq!(net.state.balance(&creator), (Amount(liquid), Amount::from_wok(50)));
+    assert_eq!(net.state.policy(&creator).pending_royalties, Amount::from_wok(50));
+    assert_eq!(net.state.outputs_held(&creator, net.now), consensus::MAX_UTXOS_PER_ADDRESS);
+    assert!(net.state.check_mempool(&buy, net.now).is_err());
+    let merge = wallet::build_consolidate(&net.state, &founder(), &creator, net.state.height, net.now).unwrap();
+    let fees: u64 = merge.iter().map(|t| t.fee.0).sum();
+    net.commit(merge).unwrap();
+    assert_eq!(net.state.policy(&creator).pending_royalties, Amount::ZERO);
+    assert_eq!(net.state.balance(&creator), (Amount(liquid + 50 * UNIT - fees), Amount::ZERO));
+    assert!(net.state.trees_match());
+}
+
+#[test]
 fn a_sale_pays_the_seller_the_royalty_and_moves_the_token() {
     let mut net = Net::new(4);
     let (_, id) = mint_crystalis(&mut net);

@@ -14,6 +14,8 @@ use crate::state::{ChainState, KeyPolicy, OutPoint, Stake, Utxo, Validator};
 use crate::tx::{Output, Release};
 use crate::{NETWORK_DEV, NETWORK_MAIN, NETWORK_TEST};
 
+pub mod launch;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct GenesisAllocation {
     pub address: Address,
@@ -45,9 +47,8 @@ pub struct GenesisValidator {
     pub pubkey: Vec<u8>,
     pub reward: Address,
     pub stake: Amount,
-    /// Entity label (e.g. "founder"), for the published concentration figures. It limits nothing:
-    /// votes follow stake, and an entity that holds two thirds of the stake does finalise alone.
-    /// The wallet and the inspector show that share, so it is disclosed rather than hidden.
+    /// Declared controller for concentration checks at mainnet launch and voluntary exit.
+    /// Votes still follow the uncapped stake of each committee member.
     #[serde(default)]
     pub entity: Option<String>,
     /// The stake cannot be unstaked before this time (genesis vesting of a staked allocation).
@@ -68,6 +69,9 @@ pub struct GenesisSpec {
     /// Share of fees diverted to the protocol reserve, in basis points. Fixed at genesis.
     #[serde(default = "default_reserve_bps")]
     pub fee_reserve_bps: u64,
+    /// Funded from the last liquid treasury share on mainnet.
+    #[serde(default)]
+    pub initial_reserve: Amount,
     /// Guest image ids consensus accepts for an epoch proof. Empty means the verifier's own
     /// compiled-in default, which is what a fresh network wants. Listing an id here is how an
     /// upgrade that changes the proof program is scheduled: every node of the new release lists
@@ -125,7 +129,7 @@ fn default_reserve_bps() -> u64 {
 
 impl GenesisSpec {
     pub fn total(&self) -> Result<Amount> {
-        let mut sum: u64 = 0;
+        let mut sum = self.initial_reserve.0;
         for a in &self.allocations {
             sum = sum.checked_add(a.amount.0).ok_or(Error::Overflow)?;
         }
@@ -149,7 +153,7 @@ impl GenesisSpec {
         }
         // The reserve is taken from the total beside the prover's and the basic pool's fixed
         // shares. Anything above the remainder would leave a negative committee share.
-        let reserved = self.fee_reserve_bps + crate::consensus::PROVER_SHARE_BPS + crate::consensus::BASIC_SHARE_BPS;
+        let reserved = self.fee_reserve_bps.saturating_add(crate::consensus::PROVER_SHARE_BPS + crate::consensus::BASIC_SHARE_BPS);
         if reserved > 10_000 {
             return Err(Error::Genesis(format!(
                 "fee_reserve_bps {} leaves nothing for the committee: the prover ({} bp) and basic pool ({} bp) shares are fixed",
@@ -199,6 +203,9 @@ impl GenesisSpec {
                 return Err(Error::Genesis(format!("validator {i} reward address belongs to another network")));
             }
         }
+        if self.network == NETWORK_MAIN {
+            self.validate_main()?;
+        }
         Ok(())
     }
 
@@ -207,7 +214,7 @@ impl GenesisSpec {
     /// genesis block is built and the state root can commit to it.
     pub fn hash(&self) -> Hash32 {
         // Prelaunch state layout revision. Never reuse the previous test chain's files or peers.
-        Hash32::tagged(b"wok/genesis/v2", &[&bincode::serialize(self).expect("spec")])
+        Hash32::tagged(b"wok/genesis/v3", &[&bincode::serialize(self).expect("spec")])
     }
 
     /// The development network: one validator, and a faucet whose seed is published in
@@ -223,6 +230,7 @@ impl GenesisSpec {
         GenesisSpec {
             network: NETWORK_DEV,
             chain_name: "WOK Devnet".into(),
+            initial_reserve: Amount::ZERO,
             timestamp_ms: 1_767_225_600_000, // 2026-01-01T00:00:00Z, fixed so every node agrees
             escrow_threshold: crate::consensus::SPEND_THRESHOLD,
             fee_reserve_bps: crate::consensus::FEE_RESERVE_BPS,
@@ -256,6 +264,7 @@ impl GenesisSpec {
         GenesisSpec {
             network: NETWORK_TEST,
             chain_name: "WOK Testnet".into(),
+            initial_reserve: Amount::ZERO,
             timestamp_ms: 1_767_225_600_000,
             escrow_threshold: crate::consensus::SPEND_THRESHOLD,
             fee_reserve_bps: crate::consensus::FEE_RESERVE_BPS,
@@ -273,6 +282,9 @@ impl GenesisSpec {
     pub fn from_json(text: &str) -> Result<Self> {
         let spec: GenesisSpec = serde_json::from_str(text).map_err(|e| Error::Genesis(e.to_string()))?;
         spec.validate()?;
+        if spec.is_main_placeholder() {
+            return Err(Error::Genesis("the prelaunch placeholder is not a mainnet genesis file".into()));
+        }
         Ok(spec)
     }
 
@@ -289,6 +301,8 @@ pub fn build(spec: &GenesisSpec) -> Result<(Block, ChainState)> {
     let mut state = ChainState::new(spec.network);
     state.escrow_threshold = spec.escrow_threshold;
     state.fee_reserve_bps = spec.fee_reserve_bps;
+    state.reserve = spec.initial_reserve;
+    state.reserve_day_base = spec.initial_reserve;
     state.commission_bps = spec.commission_bps;
     state.protocol = spec.protocol;
     state.protocol_since_ms = 0;
@@ -433,6 +447,9 @@ pub fn build(spec: &GenesisSpec) -> Result<(Block, ChainState)> {
     state.epoch_start_ms = spec.timestamp_ms;
     state.epoch_seed = Hash32::tagged(b"wok/epoch-seed/genesis", &[&spec.hash().0]);
     state.committee = state.next_committee();
+    if spec.network == NETWORK_MAIN && !spec.is_main_placeholder() {
+        launch::check_launch_power(&state)?;
+    }
     if state.committee.is_empty() {
         return Err(Error::Genesis("genesis needs at least one validator with the minimum bond".into()));
     }

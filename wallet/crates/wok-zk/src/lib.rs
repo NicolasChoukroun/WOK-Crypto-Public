@@ -105,6 +105,14 @@ pub fn image_is_set() -> bool {
     EPOCH_IMAGE_ID != [0u32; 8]
 }
 
+/// Full nodes and light verifiers must agree on the program at mainnet launch.
+pub fn check_genesis_image(spec: &wok_core::genesis::GenesisSpec) -> wok_core::Result<()> {
+    if spec.network == wok_core::NETWORK_MAIN && (!image_is_set() || spec.proof_images != [EPOCH_IMAGE_ID]) {
+        return Err(wok_core::Error::Genesis("mainnet epoch proof program does not match this release".into()));
+    }
+    Ok(())
+}
+
 /// Check the receipt alone: genuine, succinct, from [`EPOCH_IMAGE_ID`], journal equal to the
 /// attached claim.
 pub fn verify_receipt(proof: &EpochProof) -> Result<(), ZkError> {
