@@ -390,6 +390,7 @@ pub fn execute_owned(
     let split = fee_split(&next, total);
     next.height = height;
     next.head_time_ms = timestamp_ms;
+    next.reveal_boxes()?;
     let mut expelled = false;
     for e in evidence {
         e.check(&next)?;
@@ -542,12 +543,13 @@ pub struct Candidate<'a> {
 }
 
 impl<'a> Candidate<'a> {
-    pub fn new(parent: &'a ChainState, now: u64) -> Self {
+    pub fn new(parent: &'a ChainState, now: u64) -> Result<Self> {
         let mut next = parent.clone();
         next.enter_protocol(PROTOCOL, now);
         next.height += 1;
         next.head_time_ms = now;
-        Self { parent, next, txs: Vec::new(), seen: BTreeSet::new() }
+        next.reveal_boxes()?;
+        Ok(Self { parent, next, txs: Vec::new(), seen: BTreeSet::new() })
     }
 
     pub fn count(&self) -> usize { self.txs.len() }

@@ -864,7 +864,7 @@ fn candidate_matches_full_execution_at_epoch_boundary() {
     let tx = build_transfer(&chain.state, &faucet(), &faucet_addr(), &dest,
         Amount::from_wok(100), false, None, chain.state.height, chain.now).unwrap();
     let expected = chain.build(vec![tx.clone()], vec![]).unwrap();
-    let mut draft = wok_core::block::Candidate::new(&chain.state, chain.now);
+    let mut draft = wok_core::block::Candidate::new(&chain.state, chain.now).unwrap();
     assert!(draft.try_add(tx.clone()).unwrap());
     assert!(!draft.try_add(tx).unwrap());
     let result = draft.finish(expected.header.producer_id, expected.header.round, vec![]).unwrap();

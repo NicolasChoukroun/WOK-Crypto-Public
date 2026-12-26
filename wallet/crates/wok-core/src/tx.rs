@@ -261,6 +261,22 @@ pub enum Action {
     UpdateNft { id: crate::hash::Hash32, description: String, pointer: String },
     /// Owner only: delete the record.
     DestroyNft { id: crate::hash::Hash32 },
+    // ---- mint boxes (protocol 5, `crate::mintbox`). Transfer, listing, sale and destruction use the
+    // actions above, with the token's id.
+    /// Create a mint-box collection; its id is this transaction's id. Anyone may mint at `price`.
+    CreateMintBox {
+        name: String,
+        kind: crate::mintbox::BoxKind,
+        package_hash: crate::hash::Hash32,
+        link: String,
+        supply: u32,
+        price: Amount,
+        royalty_bps: u16,
+    },
+    /// Creator only: the folder moved to another address. Its content cannot change.
+    SetBoxLink { id: crate::hash::Hash32, link: String },
+    /// Mint the next token of a box. The next block decides its artwork.
+    MintFromBox { id: crate::hash::Hash32 },
 }
 
 /// The actions a stake-paid `Action::FromStake` may carry. A separate, flat type: `Action` no

@@ -22,6 +22,7 @@ use crate::consensus::{
 };
 use crate::error::{Error, Result};
 use crate::hash::Hash32;
+use crate::mintbox::{self, BoxToken, MintBox};
 use crate::nft::{self, Nft, NftCollection, NftOp};
 use crate::state_hash;
 use crate::keys::{verify_with, PublicKeyBundle};
@@ -574,7 +575,9 @@ impl StateTrees {
                     .nfts
                     .iter()
                     .map(|(id, n)| (nft::nft_key(&id.0), nft::nft_leaf(n)))
-                    .chain(state.collections.iter().map(|(id, c)| (nft::collection_key(&id.0), nft::collection_leaf(c)))),
+                    .chain(state.collections.iter().map(|(id, c)| (nft::collection_key(&id.0), nft::collection_leaf(c))))
+                    .chain(state.boxes.iter().map(|(id, b)| (mintbox::box_key(&id.0), mintbox::box_leaf(b))))
+                    .chain(state.box_tokens.iter().map(|(id, t)| (mintbox::token_key(&id.0), mintbox::token_leaf(t)))),
             ),
         }
     }
@@ -594,6 +597,8 @@ struct Touched {
     participants: BTreeSet<[u8; 32]>,
     nfts: BTreeSet<Hash32>,
     collections: BTreeSet<Hash32>,
+    boxes: BTreeSet<Hash32>,
+    box_tokens: BTreeSet<Hash32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -695,6 +700,15 @@ pub struct ChainState {
     /// Collections created per address.
     #[serde(default)]
     pub collection_creators: BTreeMap<Address, u64>,
+    // ---- mint boxes (protocol 5, `crate::mintbox`)
+    /// Every mint-box collection, by id. Committed by `trees.nft`, like their tokens.
+    #[serde(default)]
+    pub boxes: BTreeMap<Hash32, MintBox>,
+    #[serde(default)]
+    pub box_tokens: BTreeMap<Hash32, BoxToken>,
+    /// Tokens minted in the latest block, in order: the next block decides their artwork.
+    #[serde(default)]
+    pub box_pending: Vec<Hash32>,
     // ---- participation (`crate::participation`)
     /// Every enrolled wallet, by participant id.
     pub participants: BTreeMap<[u8; 32], Participant>,
@@ -823,6 +837,9 @@ impl ChainState {
             collections: BTreeMap::new(),
             nft_creators: BTreeMap::new(),
             collection_creators: BTreeMap::new(),
+            boxes: BTreeMap::new(),
+            box_tokens: BTreeMap::new(),
+            box_pending: Vec::new(),
             participants: BTreeMap::new(),
             participation_stake: Amount::ZERO,
             participation_ledger: Amount::ZERO,
@@ -848,6 +865,9 @@ impl ChainState {
         let mut listings = BTreeMap::<Address, BTreeSet<Hash32>>::new();
         for n in self.nfts.values().filter(|n| n.listing.is_some()) {
             listings.entry(n.owner).or_default().insert(n.id);
+        }
+        for (id, t) in self.box_tokens.iter().filter(|(_, t)| t.listing.is_some()) {
+            listings.entry(t.owner).or_default().insert(*id);
         }
         self.listings_by_owner = Some(listings);
         let mut index: BTreeMap<Address, BTreeSet<OutPoint>> = BTreeMap::new();
@@ -1101,8 +1121,8 @@ impl ChainState {
         self.validate_as(tx, height, now_ms, self.protocol)
     }
 
-    /// [`validate`] as a block written under `protocol` would run it. The only rule that reads the
-    /// chain's protocol is the transaction version, so this is the whole of it: the mempool uses
+    /// [`validate`] as a block written under `protocol` would run it. Rules that
+    /// depend on the protocol read the transaction's version, so this is the whole of it: the mempool uses
     /// it to check a transaction of this release's protocol while the chain is still on the older
     /// one, without copying the state.
     pub fn validate_as(&self, tx: &Tx, height: u64, now_ms: u64, protocol: u16) -> Result<SpendPlan> {
@@ -3373,9 +3393,16 @@ impl ChainState {
     fn revoke_listings(&mut self, owner: Address) {
         let ids = match &mut self.listings_by_owner {
             Some(index) => index.remove(&owner).unwrap_or_default(),
-            None => self.nfts.values().filter(|n| n.owner == owner && n.listing.is_some()).map(|n| n.id).collect(),
+            None => {
+                let tokens = self.box_tokens.iter().filter(|(_, t)| t.owner == owner && t.listing.is_some()).map(|(id, _)| *id);
+                self.nfts.values().filter(|n| n.owner == owner && n.listing.is_some()).map(|n| n.id).chain(tokens).collect()
+            }
         };
         for id in ids {
+            if let Some(t) = self.box_tokens.get(&id) {
+                self.put_box_token(BoxToken { listing: None, ..t.clone() });
+                continue;
+            }
             let mut n = self.nfts[&id].clone();
             n.listing = None;
             self.put_nft(n);
@@ -3383,11 +3410,12 @@ impl ChainState {
     }
 
     fn unindex_listing(&mut self, id: &Hash32) {
-        if let (Some(index), Some(old)) = (&mut self.listings_by_owner, self.nfts.get(id)) {
-            if let Some(listed) = index.get_mut(&old.owner) {
+        let old = self.nfts.get(id).map(|n| n.owner).or_else(|| self.box_tokens.get(id).map(|t| t.owner));
+        if let (Some(index), Some(owner)) = (&mut self.listings_by_owner, old) {
+            if let Some(listed) = index.get_mut(&owner) {
                 listed.remove(id);
                 if listed.is_empty() {
-                    index.remove(&old.owner);
+                    index.remove(&owner);
                 }
             }
         }
@@ -3424,6 +3452,38 @@ impl ChainState {
         self.collections.insert(c.id, c);
     }
 
+    pub(crate) fn put_box(&mut self, b: MintBox) {
+        match &mut self.touched {
+            Some(t) => drop(t.boxes.insert(b.id)),
+            None => drop(self.trees.nft.insert(mintbox::box_key(&b.id.0), mintbox::box_leaf(&b))),
+        }
+        self.boxes.insert(b.id, b);
+    }
+
+    pub(crate) fn put_box_token(&mut self, token: BoxToken) {
+        let id = token.id();
+        self.unindex_listing(&id);
+        if let Some(index) = &mut self.listings_by_owner {
+            if token.listing.is_some() {
+                index.entry(token.owner).or_default().insert(id);
+            }
+        }
+        match &mut self.touched {
+            Some(t) => drop(t.box_tokens.insert(id)),
+            None => drop(self.trees.nft.insert(mintbox::token_key(&id.0), mintbox::token_leaf(&token))),
+        }
+        self.box_tokens.insert(id, token);
+    }
+
+    pub(crate) fn drop_box_token(&mut self, id: &Hash32) {
+        self.unindex_listing(id);
+        match &mut self.touched {
+            Some(t) => drop(t.box_tokens.insert(*id)),
+            None => drop(self.trees.nft.remove(&mintbox::token_key(&id.0))),
+        }
+        self.box_tokens.remove(id);
+    }
+
     /// Rebuild the trees from the maps: for genesis, and wherever a state comes from someone else
     /// (a witness inside the proof).
     pub fn rebuild_trees(&mut self) {
@@ -3454,6 +3514,12 @@ impl ChainState {
         }
         for id in &t.collections {
             nft_changes.insert(nft::collection_key(&id.0), self.collections.get(id).map(nft::collection_leaf));
+        }
+        for id in &t.boxes {
+            nft_changes.insert(mintbox::box_key(&id.0), self.boxes.get(id).map(mintbox::box_leaf));
+        }
+        for id in &t.box_tokens {
+            nft_changes.insert(mintbox::token_key(&id.0), self.box_tokens.get(id).map(mintbox::token_leaf));
         }
         self.trees.nft.apply(nft_changes);
     }
@@ -3535,7 +3601,14 @@ impl ChainState {
         );
         // Protocol 4 added the NFT tree and its counters. Blocks of protocol 3 must still hash to
         // the root they were produced under, so the new leaf is used only from the fork on.
-        if self.protocol >= 4 {
+        // Protocol 5 adds the tokens whose artwork the next block decides.
+        if self.protocol >= mintbox::MINT_BOX_PROTOCOL {
+            let nfts = (&self.trees.nft.root(), &self.nft_creators, &self.collection_creators, &self.box_pending);
+            state_hash::leaf(
+                b"wok/globals/v4",
+                &bincode::serialize(&(globals, identity, participation, nfts)).expect("globals"),
+            )
+        } else if self.protocol == 4 {
             let nfts = (&self.trees.nft.root(), &self.nft_creators, &self.collection_creators);
             state_hash::leaf(
                 b"wok/globals/v3",

@@ -170,3 +170,28 @@ pub fn claim_tx(claim: EpochClaim, receipt: &[u8]) -> Tx {
     tx.action = Some(Action::EpochProof { claim, receipt: receipt.to_vec() });
     tx
 }
+
+/// One epoch with a mint box of each kind and a token from each. One more token is minted in the block that
+/// closes the epoch, so the next epoch starts with its draw.
+pub fn mint_boxes(rec: &mut Recorded) {
+    use wok_core::mintbox::BoxKind;
+    use wok_core::wallet::{build_box_create, build_box_mint};
+    let (k, from) = (faucet(), addr(&faucet()));
+    let mut ids = Vec::new();
+    for (kind, supply) in [(BoxKind::Generated, 0), (BoxKind::Pictures, 3)] {
+        let hash = wok_core::Hash32::of(&[supply as u8]);
+        let tx = build_box_create(
+            &rec.state, &k, &from, "Box", kind, hash, "https://art.example/box/", supply, Amount::ZERO, 500, rec.state.height, rec.now,
+        )
+        .unwrap();
+        ids.push(tx.txid());
+        push(rec, vec![tx]);
+    }
+    for id in &ids {
+        let tx = build_box_mint(&rec.state, &k, &from, *id, rec.state.height, rec.now).unwrap();
+        push(rec, vec![tx]);
+    }
+    let last = build_box_mint(&rec.state, &k, &from, ids[0], rec.state.height, rec.now).unwrap();
+    close_epoch(rec, vec![last]);
+    assert_eq!((rec.state.box_tokens.len(), rec.state.box_pending.len()), (3, 1));
+}

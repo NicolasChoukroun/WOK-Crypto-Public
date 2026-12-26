@@ -997,21 +997,29 @@ pub fn build_nft_buy(
     state: &ChainState, keys: &WalletKeys, from: &Address, id: crate::Hash32,
     expected_seller: Address, expected_price: Amount, height: u64, now_ms: u64,
 ) -> Result<Tx> {
-    let n = state.nfts.get(&id).ok_or_else(|| Error::Invalid("unknown NFT".into()))?;
-    let listing = n.listing.clone().ok_or_else(|| Error::Invalid("this token is not for sale".into()))?;
-    if n.owner != expected_seller || listing.price != expected_price {
+    // Owner, listing and royalty, from either kind of token.
+    let (owner, listing, royalty_bps, royalty_to) = match (state.nfts.get(&id), state.box_tokens.get(&id)) {
+        (Some(n), _) => (n.owner, n.listing.clone(), n.royalty_bps, n.royalty_to),
+        (None, Some(t)) => {
+            let b = state.boxes.get(&t.mint_box).ok_or_else(|| Error::Invalid("unknown mint box".into()))?;
+            (t.owner, t.listing.clone(), b.royalty_bps, b.creator)
+        }
+        _ => return Err(Error::Invalid("unknown NFT".into())),
+    };
+    let listing = listing.ok_or_else(|| Error::Invalid("this token is not for sale".into()))?;
+    if owner != expected_seller || listing.price != expected_price {
         return Err(Error::Invalid("listing changed, refresh and confirm the new offer".into()));
     }
     let price = listing.price;
-    let royalty = if n.royalty_bps > 0 && n.royalty_to != n.owner {
-        crate::nft::royalty_of(price, n.royalty_bps)
+    let royalty = if royalty_bps > 0 && royalty_to != owner {
+        crate::nft::royalty_of(price, royalty_bps)
     } else {
         Amount::ZERO
     };
     let mut payments = Vec::new();
-    payments.push(Output::immediate(n.owner, Amount(price.0 - royalty.0)));
-    if royalty.0 > 0 && n.royalty_to != *from {
-        payments.push(Output::immediate(n.royalty_to, royalty));
+    payments.push(Output::immediate(owner, Amount(price.0 - royalty.0)));
+    if royalty.0 > 0 && royalty_to != *from {
+        payments.push(Output::immediate(royalty_to, royalty));
     }
     nft_tx(state, keys, from, Action::BuyNft { id }, price, payments, Amount::ZERO, height, now_ms)
 }
@@ -1042,4 +1050,43 @@ pub fn build_nft_update(
 
 pub fn build_nft_destroy(state: &ChainState, keys: &WalletKeys, from: &Address, id: crate::Hash32, height: u64, now_ms: u64) -> Result<Tx> {
     nft_tx(state, keys, from, Action::DestroyNft { id }, Amount::ZERO, Vec::new(), Amount::ZERO, height, now_ms)
+}
+
+// ------------------------------------------------------------------ mint boxes (protocol 5)
+
+/// Create a mint-box collection (`crate::mintbox`). Its id is the id of the returned transaction.
+#[allow(clippy::too_many_arguments)]
+pub fn build_box_create(
+    state: &ChainState,
+    keys: &WalletKeys,
+    from: &Address,
+    name: &str,
+    kind: crate::mintbox::BoxKind,
+    package_hash: crate::Hash32,
+    link: &str,
+    supply: u32,
+    price: Amount,
+    royalty_bps: u16,
+    height: u64,
+    now_ms: u64,
+) -> Result<Tx> {
+    let b = crate::mintbox::MintBox::new(crate::Hash32::ZERO, *from, name, kind, package_hash, link, supply, price, royalty_bps)?;
+    let action = Action::CreateMintBox { name: b.name.clone(), kind, package_hash, link: b.link.clone(), supply, price, royalty_bps };
+    nft_tx(state, keys, from, action, Amount::ZERO, Vec::new(), crate::mintbox::box_fee_for(&b), height, now_ms)
+}
+
+/// Point a mint box to the folder's new address.
+pub fn build_box_link(state: &ChainState, keys: &WalletKeys, from: &Address, id: crate::Hash32, link: &str, height: u64, now_ms: u64) -> Result<Tx> {
+    let b = state.boxes.get(&id).ok_or_else(|| Error::Invalid("unknown mint box".into()))?;
+    let fee = crate::mintbox::link_growth_fee(b, link);
+    nft_tx(state, keys, from, Action::SetBoxLink { id, link: link.to_string() }, Amount::ZERO, Vec::new(), fee, height, now_ms)
+}
+
+/// Mint one token from a box, paying its price to the creator. The next block decides the artwork.
+pub fn build_box_mint(state: &ChainState, keys: &WalletKeys, from: &Address, id: crate::Hash32, height: u64, now_ms: u64) -> Result<Tx> {
+    let b = state.boxes.get(&id).ok_or_else(|| Error::Invalid("unknown mint box".into()))?;
+    let price = if *from == b.creator { Amount::ZERO } else { b.price };
+    let payments = if price == Amount::ZERO { Vec::new() } else { vec![Output::immediate(b.creator, price)] };
+    let fee = crate::mintbox::token_fee_for(b.kind, from);
+    nft_tx(state, keys, from, Action::MintFromBox { id }, price, payments, fee, height, now_ms)
 }

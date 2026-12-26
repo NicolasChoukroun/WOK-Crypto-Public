@@ -38,6 +38,24 @@ fn fake_verifier(_claim: &EpochClaim, receipt: &[u8], allowed: &[[u32; 8]]) -> w
     }
 }
 
+/// The proof covers mint boxes: the draw of a token minted in the last block of an epoch belongs to the
+/// next one, whose witness must carry it.
+#[test]
+fn mint_boxes_are_proved_across_an_epoch_boundary() {
+    let mut rec = record(0, 0, 0);
+    mint_boxes(&mut rec);
+    push(&mut rec, vec![]);
+    assert!(rec.state.box_pending.is_empty());
+    close_epoch(&mut rec, vec![]);
+    let first = run_epoch(rec.witness(0)).unwrap();
+    let second = run_epoch(extending(&rec, 1, &first)).unwrap();
+    assert_eq!((second.epoch, second.end_header), (1, rec.state.head));
+    // A witness that hides the pending draw does not match the header it starts from.
+    let mut w = extending(&rec, 1, &first);
+    w.start_state.box_pending.clear();
+    assert!(run_epoch(w).is_err());
+}
+
 #[test]
 fn the_first_valid_proof_earns_the_epoch_bounty() {
     set_proof_verifier(fake_verifier);

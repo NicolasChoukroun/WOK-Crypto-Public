@@ -108,6 +108,12 @@ pub enum NftOp {
     PutCollection(NftCollection),
     PutNft(Nft),
     Destroy { id: Hash32, creator: Address },
+    // Mint boxes (`crate::mintbox`).
+    CreateBox(crate::mintbox::MintBox),
+    BoxLink { id: Hash32, link: String },
+    MintFromBox { id: Hash32, owner: Address },
+    PutBoxToken(crate::mintbox::BoxToken),
+    DropBoxToken(Hash32),
 }
 
 /// Result of validating the action of a `TxKind::Nft` transaction.
@@ -406,7 +412,7 @@ fn check_media_type(media_type: &str, has_content: bool) -> Result<()> {
 
 /// Check a payment of the sender's that is not a `Transfer` output: the same threshold, trusted
 /// payee and daily-cap rules apply, so a stolen key cannot spend more than it could by transfer.
-fn charge_payment(
+pub(crate) fn charge_payment(
     policy: &mut KeyPolicy,
     threshold: Amount,
     dest: Address,
@@ -435,6 +441,65 @@ fn charge_payment(
     Ok(())
 }
 
+pub(crate) fn check_listing(price: Amount, expires_height: u64, height: u64) -> Result<()> {
+    if price == Amount::ZERO {
+        return Err(Error::Invalid("a listing needs a positive price".into()));
+    }
+    if expires_height != 0 && expires_height <= height {
+        return Err(Error::Invalid("a listing must expire after the block that makes it".into()));
+    }
+    Ok(())
+}
+
+/// The payment rules of a purchase, the same for every kind of token. Returns the price and who
+/// receives a separate royalty, if anybody.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn check_sale(
+    tx: &Tx,
+    buyer: &Address,
+    policy: &mut KeyPolicy,
+    threshold: Amount,
+    owner: &Address,
+    listing: &Listing,
+    royalty_bps: u16,
+    royalty_to: &Address,
+    height: u64,
+    now_ms: u64,
+) -> Result<(Amount, Option<Address>)> {
+    if listing.expires_height != 0 && height > listing.expires_height {
+        return Err(Error::Invalid("this listing has expired".into()));
+    }
+    if owner == buyer {
+        return Err(Error::Invalid("the owner cannot buy its own token".into()));
+    }
+    let price = listing.price;
+    let royalty = if royalty_bps > 0 && royalty_to != owner { royalty_of(price, royalty_bps) } else { Amount::ZERO };
+    let seller_gets = Amount(price.0 - royalty.0);
+    let royalty_paid = royalty.0 > 0 && royalty_to != buyer;
+    // What the buyer must pay: the seller its share, the royalty to its address, and nothing else
+    // but change back to itself.
+    let mut owe: BTreeMap<Address, u64> = BTreeMap::new();
+    *owe.entry(*owner).or_default() += seller_gets.0;
+    if royalty_paid {
+        *owe.entry(*royalty_to).or_default() += royalty.0;
+    }
+    let mut seen: BTreeMap<Address, Vec<u64>> = BTreeMap::new();
+    for out in tx.outputs.iter().filter(|o| o.address != *buyer) {
+        seen.entry(out.address).or_default().push(out.amount.0);
+    }
+    let expected: BTreeMap<Address, Vec<u64>> = owe.into_iter().map(|(a, v)| (a, vec![v])).collect();
+    if seen != expected {
+        return Err(Error::Invalid("a purchase pays the seller and the royalty exactly; the rest is change".into()));
+    }
+    // Require trust based on gross price, but count only actual external payments against
+    // destination and global spending caps.
+    charge_payment(policy, threshold, *owner, price, seller_gets, now_ms)?;
+    if royalty_paid {
+        charge_payment(policy, threshold, *royalty_to, royalty, royalty, now_ms)?;
+    }
+    Ok((price, royalty_paid.then_some(*royalty_to)))
+}
+
 impl ChainState {
     /// Validate the action of a `TxKind::Nft` transaction. The caller has already resolved the
     /// sender, checked its signatures (including the recovery co-signature when frozen), and
@@ -453,6 +518,9 @@ impl ChainState {
             if !matches!(out.release, Release::Immediate) {
                 return Err(Error::Invalid("an NFT transaction pays immediately".into()));
             }
+        }
+        if let Some(check) = self.validate_box(tx, sender, action, policy, height, now_ms)? {
+            return Ok(check);
         }
         let threshold = self.escrow_threshold;
         let txid = tx.txid();
@@ -473,6 +541,11 @@ impl ChainState {
                     return Err(Error::Invalid(format!(
                         "a collection holds at most {NFT_MAX_COLLECTION_SUPPLY} tokens"
                     )));
+                }
+                // Whoever mints into an open collection chooses the artwork and the royalty, so the
+                // creator controls neither. Mint boxes replace it.
+                if *open_mint && tx.version >= crate::mintbox::MINT_BOX_PROTOCOL {
+                    return Err(Error::Invalid("a collection open to everyone is a mint box".into()));
                 }
                 if !*open_mint && *mint_price != Amount::ZERO {
                     return Err(Error::Invalid("a closed collection has no mint price".into()));
@@ -640,12 +713,7 @@ impl ChainState {
                 if !n.transferable {
                     return Err(Error::Invalid("a soulbound token cannot be listed".into()));
                 }
-                if *price == Amount::ZERO {
-                    return Err(Error::Invalid("a listing needs a positive price".into()));
-                }
-                if *expires_height != 0 && *expires_height <= height {
-                    return Err(Error::Invalid("a listing must expire after the block that makes it".into()));
-                }
+                check_listing(*price, *expires_height, height)?;
                 if !change_only {
                     return Err(Error::Invalid("the only output of a listing is change".into()));
                 }
@@ -671,50 +739,12 @@ impl ChainState {
             Action::BuyNft { id } => {
                 let n = self.nft(id)?;
                 let listing = n.listing.clone().ok_or(Error::Invalid("this token is not for sale".into()))?;
-                if listing.expires_height != 0 && height > listing.expires_height {
-                    return Err(Error::Invalid("this listing has expired".into()));
-                }
-                if n.owner == *sender {
-                    return Err(Error::Invalid("the owner cannot buy its own token".into()));
-                }
                 if !n.transferable {
                     return Err(Error::Invalid("a soulbound token cannot be bought".into()));
                 }
-                let price = listing.price;
-                let royalty = if n.royalty_bps > 0 && n.royalty_to != n.owner {
-                    royalty_of(price, n.royalty_bps)
-                } else {
-                    Amount::ZERO
-                };
-                let seller_gets = Amount(price.0 - royalty.0);
-                // What the buyer must pay: the seller its share, the royalty to its address, and
-                // nothing else but change back to itself.
-                let mut owe: BTreeMap<Address, u64> = BTreeMap::new();
-                *owe.entry(n.owner).or_default() += seller_gets.0;
-                if royalty.0 > 0 && n.royalty_to != *sender {
-                    *owe.entry(n.royalty_to).or_default() += royalty.0;
-                }
-                let mut seen: BTreeMap<Address, Vec<u64>> = BTreeMap::new();
-                for out in &tx.outputs {
-                    if out.address == *sender {
-                        continue;
-                    }
-                    seen.entry(out.address).or_default().push(out.amount.0);
-                }
-                let expected: BTreeMap<Address, Vec<u64>> = owe.into_iter().map(|(a, v)| (a, vec![v])).collect();
-                if seen != expected {
-                    return Err(Error::Invalid(
-                        "a purchase pays the seller and the royalty exactly; the rest is change".into(),
-                    ));
-                }
-                // Require trust based on gross price, but count only actual external
-                // payments against destination and global spending caps.
-                charge_payment(policy, threshold, n.owner, price, seller_gets, now_ms)?;
-                if royalty.0 > 0 && n.royalty_to != *sender {
-                    charge_payment(policy, threshold, n.royalty_to, royalty, royalty, now_ms)?;
-                    check.royalty_recipient = Some(n.royalty_to);
-                }
-                check.fee_base = price;
+                (check.fee_base, check.royalty_recipient) = check_sale(
+                    tx, sender, policy, threshold, &n.owner, &listing, n.royalty_bps, &n.royalty_to, height, now_ms,
+                )?;
                 let mut n2 = n.clone();
                 n2.owner = *sender;
                 n2.listing = None;
@@ -787,6 +817,7 @@ impl ChainState {
                         }
                     }
                 }
+                other => self.apply_box(other)?,
             }
         }
         Ok(())

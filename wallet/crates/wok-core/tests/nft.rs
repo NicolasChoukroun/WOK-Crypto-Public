@@ -11,6 +11,7 @@ use wok_core::nft::{
     self, NFT_MAX_COLLECTION_SUPPLY, NFT_MAX_COLLECTIONS_PER_CREATOR, NFT_MAX_PER_CREATOR, NFT_MAX_ROYALTY_BPS,
     NFT_STATE_FEE_BASE,
 };
+use wok_core::mintbox::{self, Art, BoxKind};
 use wok_core::sparse;
 use wok_core::state::{ChainState, KeyPolicy, TrustEntry};
 use wok_core::tx::{Action, Release};
@@ -124,7 +125,8 @@ fn the_crystalis_artwork_and_the_website_page_agree() {
     let wallet = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let Ok(art) = std::fs::read(wallet.join("public/crystalis.png")) else { return };
     let Ok(page) = std::fs::read_to_string(wallet.join("../../Website/crystalis.html")) else { return };
-    let idx = page.find("hash: '").expect("the CRYSTALIS block has a hash");
+    // The page of the mint-box series (scripts/pages/crystalis.html) carries no artwork hash.
+    let Some(idx) = page.find("hash: '") else { return };
     let hex = &page[idx + 7..idx + 7 + 64];
     assert_eq!(Hash32::of(&art).to_hex(), hex, "the page's hash is the BLAKE3 of the artwork");
     let sidx = page.find("size: '").expect("the CRYSTALIS block has a size");
@@ -477,7 +479,7 @@ fn a_purchase_above_the_threshold_needs_a_trusted_payee_and_listings_expire() {
 }
 
 #[test]
-fn collection_limits_open_mints_and_soulbound_tokens() {
+fn collection_limits_and_soulbound_tokens() {
     let mut net = Net::new(4);
     let k = founder();
     let a = addr(&k);
@@ -519,27 +521,13 @@ fn collection_limits_open_mints_and_soulbound_tokens() {
         Err(Error::Invalid(_))
     ));
 
-    // Open collection at 3 WOK: anyone may mint, and the price reaches the creator.
+    // An open collection let each minter choose the artwork and the royalty: it is a mint box now.
     let open = wallet::build_nft_create_collection(
         &net.state, &k, &a, "Crystals", "An open series", Hash32::ZERO, 0, true, Amount::from_wok(3), net.state.height,
         net.now,
     )
     .unwrap();
-    let open_id = open.txid();
-    net.commit(vec![open]).unwrap();
-    let creator_before = net.state.balance(&a).0.0;
-    let mint = wallet::build_nft_mint(
-        &net.state, &k1, &a1, Some(open_id), "Crystal #1", "", "", Hash32::of(b"c1"), 50, "image/png", true, 0, a1,
-        net.state.height, net.now,
-    )
-    .unwrap();
-    let mint_id = mint.txid();
-    net.commit(vec![mint]).unwrap();
-    assert_eq!(net.state.nfts[&mint_id].owner, a1);
-    assert_eq!(net.state.nfts[&mint_id].serial, 1);
-    assert_eq!(net.state.nfts[&mint_id].creator, a1);
-    assert_eq!(net.state.collections[&open_id].minted, 1);
-    assert_eq!(net.state.balance(&a).0.0, creator_before + Amount::from_wok(3).0);
+    assert!(matches!(net.state.check_mempool(&open, net.now), Err(Error::Invalid(_))));
 
     // Refusals of malformed or over-cap creations.
     let bad_supply = wallet::build_nft_create_collection(
@@ -711,7 +699,7 @@ fn a_frozen_address_needs_its_recovery_key_for_nfts() {
 }
 
 #[test]
-fn a_protocol_3_chain_forks_to_4_with_the_first_protocol_4_block() {
+fn a_protocol_3_chain_forks_with_the_first_block_of_this_protocol() {
     let ids: Vec<IdentityKey> = (0..4).map(|i| IdentityKey::from_seed([0x30 + i; 32])).collect();
     let mut spec = GenesisSpec::dev();
     spec.protocol = 3;
@@ -732,15 +720,19 @@ fn a_protocol_3_chain_forks_to_4_with_the_first_protocol_4_block() {
     let root3 = state.globals_root();
     // The protocol-4 leaf adds the NFT tree and counters: same state, different root.
     state.protocol = 4;
-    assert_ne!(state.globals_root(), root3);
+    let root4 = state.globals_root();
+    assert_ne!(root4, root3);
+    // Protocol 5 adds the tokens waiting for their artwork.
+    state.protocol = 5;
+    assert_ne!(state.globals_root(), root4);
     state.protocol = 3;
 
-    // A protocol-4 transaction is not valid under protocol 3 rules.
+    // A transaction of this protocol is not valid under protocol 3 rules.
     let k = founder();
     let a = addr(&k);
     let mut tx = Tx::new(TxKind::Nft, NETWORK_DEV);
     tx.genesis = state.genesis_hash;
-    assert_eq!(tx.version, 4);
+    assert_eq!(tx.version, wok_core::PROTOCOL);
     tx.action = Some(Action::CreateCollection {
         name: "Crystalis".into(),
         description: String::new(),
@@ -749,17 +741,200 @@ fn a_protocol_3_chain_forks_to_4_with_the_first_protocol_4_block() {
         open_mint: false,
         mint_price: Amount::ZERO,
     });
-    assert!(matches!(state.validate(&tx, 1, state.head_time_ms + 1_000), Err(Error::Version(4))));
+    assert!(matches!(state.validate(&tx, 1, state.head_time_ms + 1_000), Err(Error::Version(wok_core::PROTOCOL))));
 
-    // The first certified block in protocol 4 is the fork; from then on the NFT rules run.
+    // The first certified block in this protocol is the fork; from then on the NFT rules run.
     let mut net = Net { state, now: spec.timestamp_ms + 2_000, ids };
     net.state.policies.get_mut(&a).unwrap().global_cap = Amount::from_wok(10_000_000);
     net.state.rebuild_trees();
     net.commit(vec![]).unwrap();
-    assert_eq!(net.state.protocol, 4);
+    assert_eq!(net.state.protocol, wok_core::PROTOCOL);
     assert_eq!(net.state.height, 1);
 
     let (collection, id) = mint_crystalis(&mut net);
     assert_eq!(net.state.nfts[&id].collection, Some(collection));
     assert_eq!(net.state.nfts[&id].serial, 1);
+}
+
+// ------------------------------------------------------------------ mint boxes (protocol 5)
+
+const FOLDER: &str = "https://art.example/box/";
+
+fn open_box(net: &mut Net, kind: BoxKind, supply: u32, price: u64) -> Hash32 {
+    let k = founder();
+    let tx = wallet::build_box_create(
+        &net.state, &k, &addr(&k), "Any art", kind, Hash32::of(b"collection.json"), FOLDER, supply,
+        Amount::from_wok(price), 500, net.state.height, net.now,
+    )
+    .unwrap();
+    let id = tx.txid();
+    net.commit(vec![tx]).unwrap();
+    id
+}
+
+fn refused(net: &Net, tx: &Tx, why: &str) {
+    let e = net.state.check_mempool(tx, net.now).unwrap_err();
+    assert!(format!("{e}").contains(why), "{e}");
+}
+
+fn mint(net: &Net, k: &WalletKeys, id: Hash32) -> Tx {
+    wallet::build_box_mint(&net.state, k, &addr(k), id, net.state.height, net.now).unwrap()
+}
+
+#[test]
+fn a_generated_token_gets_its_seed_from_the_block_after_its_mint() {
+    let mut net = Net::new(4);
+    let (k, k1) = (founder(), user(1));
+    let (a, a1) = (addr(&k), addr(&k1));
+    net.pay(a1, 500);
+    let id = open_box(&mut net, BoxKind::Generated, 0, 10);
+    let creator_had = net.state.balance(&a).0 .0;
+
+    let tx = mint(&net, &k1, id);
+    net.commit(vec![tx]).unwrap();
+    let mint_block = net.state.head;
+    let first = mintbox::token_id(&id, 1);
+    assert_eq!(net.state.box_tokens[&first].art, Art::Pending);
+    assert_eq!(net.state.box_pending, vec![first]);
+    assert_eq!(net.state.balance(&a).0 .0, creator_had + Amount::from_wok(10).0);
+    // Nothing can be done with it before it has its artwork.
+    let early = wallet::build_nft_transfer(&net.state, &k1, &a1, first, &a, net.state.height, net.now).unwrap();
+    assert!(matches!(net.state.check_mempool(&early, net.now), Err(Error::Invalid(_))));
+
+    // An empty block is enough to reveal, and the seed is the published formula.
+    net.commit(vec![]).unwrap();
+    let seed = mintbox::seed(&mint_block, &first, &a1);
+    assert_eq!(net.state.box_tokens[&first].art, Art::Seed(seed));
+    assert!(net.state.box_pending.is_empty());
+
+    // The same address gets another seed next time, and a sale changes neither.
+    let tx = mint(&net, &k1, id);
+    net.commit(vec![tx]).unwrap();
+    net.commit(vec![]).unwrap();
+    let second = &net.state.box_tokens[&mintbox::token_id(&id, 2)];
+    assert!(second.art != Art::Seed(seed) && second.art != Art::Pending);
+    let give = wallet::build_nft_transfer(&net.state, &k1, &a1, first, &a, net.state.height, net.now).unwrap();
+    net.commit(vec![give]).unwrap();
+    let t = &net.state.box_tokens[&first];
+    assert_eq!((t.owner, t.art), (a, Art::Seed(seed)));
+
+    let bytes = bincode::serialized_size(t).unwrap();
+    assert!(bytes <= 125, "a mint-box token is {bytes} bytes");
+}
+
+#[test]
+fn a_picture_stack_gives_every_picture_once_then_is_sold_out() {
+    let mut net = Net::new(4);
+    let (k, k1, k2) = (founder(), user(1), user(2));
+    net.pay(addr(&k1), 500);
+    net.pay(addr(&k2), 500);
+    let id = open_box(&mut net, BoxKind::Pictures, 5, 0);
+    // Several mints in one block, then more while the first ones are being revealed.
+    let block = vec![mint(&net, &k, id), mint(&net, &k1, id), mint(&net, &k2, id)];
+    net.commit(block).unwrap();
+    let block = vec![mint(&net, &k1, id), mint(&net, &k2, id)];
+    net.commit(block).unwrap();
+    assert_eq!(net.state.box_pending.len(), 2);
+    let late = mint(&net, &k1, id);
+    assert!(matches!(net.state.check_mempool(&late, net.now), Err(Error::Invalid(_))));
+    net.commit(vec![]).unwrap();
+    let mut got: Vec<u32> = net
+        .state
+        .box_tokens
+        .values()
+        .map(|t| match t.art {
+            Art::Picture(p) => p,
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    got.sort();
+    assert_eq!(got, [0, 1, 2, 3, 4]);
+    let b = &net.state.boxes[&id];
+    assert!(b.sold_out() && b.taken.is_empty());
+
+    // Destroying a token frees neither its number nor its picture.
+    let t = net.state.box_tokens.values().find(|t| t.owner == addr(&k1)).unwrap().id();
+    let gone = wallet::build_nft_destroy(&net.state, &k1, &addr(&k1), t, net.state.height, net.now).unwrap();
+    net.commit(vec![gone]).unwrap();
+    assert!(!net.state.box_tokens.contains_key(&t));
+    refused(&net, &mint(&net, &k1, id), "sold out");
+}
+
+#[test]
+fn a_mint_box_token_is_sold_with_the_royalty_its_collection_fixed() {
+    let mut net = Net::new(4);
+    let (k, k1, k2) = (founder(), user(1), user(2));
+    let (a, a1, a2) = (addr(&k), addr(&k1), addr(&k2));
+    net.pay(a1, 500);
+    net.pay(a2, 500);
+    let id = open_box(&mut net, BoxKind::Generated, 10, 1);
+    let tx = mint(&net, &k1, id);
+    net.commit(vec![tx]).unwrap();
+    net.commit(vec![]).unwrap();
+    let t = mintbox::token_id(&id, 1);
+    let list = |net: &Net| wallet::build_nft_list(&net.state, &k1, &a1, t, Amount::from_wok(100), 0, net.state.height, net.now).unwrap();
+    let tx = list(&net);
+    net.commit(vec![tx]).unwrap();
+    // A listing survives a restart, and a freeze withdraws it.
+    let bytes = bincode::serialize(&net.state).unwrap();
+    net.state = ChainState::decode(&bytes).unwrap();
+    let freeze = wallet::build_nft_unlist(&net.state, &k1, &a1, t, net.state.height, net.now).unwrap();
+    net.commit(vec![freeze]).unwrap();
+    assert!(net.state.box_tokens[&t].listing.is_none());
+    let tx = list(&net);
+    net.commit(vec![tx]).unwrap();
+
+    let (creator, seller) = (net.state.balance(&a).0 .0, net.state.balance(&a1).0 .0);
+    let buy = wallet::build_nft_buy(&net.state, &k2, &a2, t, a1, Amount::from_wok(100), net.state.height, net.now).unwrap();
+    // The royalty cannot be left out.
+    let mut cheat = buy.clone();
+    cheat.outputs.iter_mut().filter(|o| o.address == a).for_each(|o| o.address = a2);
+    cheat.sign_spend(&k2).unwrap();
+    refused(&net, &cheat, "royalty exactly");
+    net.commit(vec![buy]).unwrap();
+    assert_eq!(net.state.box_tokens[&t].owner, a2);
+    assert_eq!(net.state.balance(&a).0 .0, creator + Amount::from_wok(5).0);
+    assert_eq!(net.state.balance(&a1).0 .0, seller + Amount::from_wok(95).0);
+}
+
+#[test]
+fn a_mint_box_refuses_what_it_should() {
+    let mut net = Net::new(4);
+    let (k, k1) = (founder(), user(1));
+    let (a, a1) = (addr(&k), addr(&k1));
+    net.pay(a1, 500);
+    let id = open_box(&mut net, BoxKind::Generated, 3, 10);
+    let make = |kind, supply, link: &str, bps| {
+        wallet::build_box_create(
+            &net.state, &k, &a, "Bad", kind, Hash32::of(b"p"), link, supply, Amount::ZERO, bps, net.state.height, net.now,
+        )
+    };
+    assert!(make(BoxKind::Pictures, 0, FOLDER, 0).is_err());
+    assert!(make(BoxKind::Pictures, mintbox::BOX_MAX_PICTURES + 1, FOLDER, 0).is_err());
+    assert!(make(BoxKind::Generated, 1, "http://art.example/", 0).is_err());
+    assert!(make(BoxKind::Generated, 1, FOLDER, NFT_MAX_ROYALTY_BPS + 1).is_err());
+
+    // Unpaid mint: change only.
+    let mut free = mint(&net, &k1, id);
+    let paid = free.outputs.iter().filter(|o| o.address == a).map(|o| o.amount.0).sum::<u64>();
+    assert_eq!(paid, Amount::from_wok(10).0);
+    free.outputs.iter_mut().for_each(|o| o.address = a1);
+    free.sign_spend(&k1).unwrap();
+    refused(&net, &free, "price to its creator");
+
+    // Only the creator moves the folder; the hash stays.
+    let to = "https://elsewhere.example/box/";
+    let theirs = wallet::build_box_link(&net.state, &k1, &a1, id, to, net.state.height, net.now).unwrap();
+    refused(&net, &theirs, "only the collection's creator");
+    let ours = wallet::build_box_link(&net.state, &k, &a, id, to, net.state.height, net.now).unwrap();
+    net.commit(vec![ours]).unwrap();
+    assert_eq!(net.state.boxes[&id].link, to);
+    assert_eq!(net.state.boxes[&id].package_hash, Hash32::of(b"collection.json"));
+
+    // The rules start with protocol 5.
+    let mut old = mint(&net, &k1, id);
+    old.version = 4;
+    old.sign_spend(&k1).unwrap();
+    let e = net.state.validate_as(&old, net.state.height + 1, net.now, 4).unwrap_err();
+    assert!(format!("{e}").contains("start with protocol 5"), "{e}");
 }
